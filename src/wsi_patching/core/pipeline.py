@@ -742,15 +742,7 @@ def _producer_worker(
         for out in pipe(iter(())):
             if stop_event is not None and stop_event.is_set():
                 break
-            # bounded put with stop-aware retry
-            while True:
-                try:
-                    producer_queue.put(out, block=True, timeout=0.5)
-                    break
-                except Full:
-                    if stop_event is not None and stop_event.is_set():
-                        break
-                    continue
+            _put_until_stopped(producer_queue, out, stop_event)
 
     except Exception as e:
         if not gracefully_handle_producer_errors:
@@ -772,8 +764,15 @@ def _producer_worker(
         set_current_profiler(None)
         set_current_audit(None)
 
-        # best-effort stream boundary
+        _put_until_stopped(producer_queue, EndOfStream(wsi_id=Path(slide_path).stem), stop_event)
+
+
+def _put_until_stopped(queue: Queue, item: Any, stop_event: Optional[Event]) -> None:
+    """Block until `item` is on `queue`, giving up only once `stop_event` is set."""
+    while True:
         try:
-            producer_queue.put(EndOfStream(), block=True, timeout=0.5)
-        except Exception:
-            pass
+            queue.put(item, block=True, timeout=0.5)
+            return
+        except Full:
+            if stop_event is not None and stop_event.is_set():
+                return

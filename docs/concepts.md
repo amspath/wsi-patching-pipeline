@@ -46,7 +46,7 @@ Running a pipeline spawns three categories of threads:
              └─────────────────────┘
 ```
 
-- **Producer threads** each run an independent copy of the full stage chain for one slide. When a producer finishes a slide it puts an `EndOfStream` sentinel on the queue to signal the slide boundary. The supervisor then spawns a new producer for the next pending slide.
+- **Producer threads** each run an independent copy of the full stage chain for one slide. When a producer finishes a slide it puts an `EndOfStream(wsi_id)` sentinel on the queue to signal the slide boundary. Stream writers receive it through `on_slide_end(wsi_id)`. The supervisor then spawns a new producer for the next pending slide.
 - **The queue** is bounded (`maxsize = writer_prefetch_factor × num_workers`, default 8). This provides natural backpressure: producers block when the writer is slow rather than accumulating unbounded memory.
 - **`EndOfQueue`** is put onto the queue once all slides are done, signalling the writer to stop.
 - In **`.stream()` mode** the writer runs as a generator in the caller's thread — each iteration of `for wsi_id, images, ... in p.stream()` drives the writer forward.

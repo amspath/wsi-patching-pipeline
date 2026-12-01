@@ -102,3 +102,26 @@ def test_exception_in_stream_is_propagated(caplog):
 
     # optional: ensure error was logged
     assert any("Exception in writer:" in rec.message for rec in caplog.records)
+
+
+class _SlideEndWriter(_PassThroughWriter):
+    def on_slide_end(self, wsi_id: str):
+        yield f"END:{wsi_id}"
+
+
+def test_on_slide_end_yields_after_end_of_stream_with_id():
+    q = Queue()
+    for msg in (["a"], EndOfStream(wsi_id="s1"), EndOfStream(), ["b"], EndOfQueue()):
+        q.put(msg)
+
+    out = _drain(_SlideEndWriter().start_writer(q, verbosity_level="INFO", poll_s=0.05))
+    assert out == ["Y:a", "END:s1", "Y:b"]
+
+
+def test_default_on_slide_end_is_noop():
+    q = Queue()
+    for msg in (["a"], EndOfStream(wsi_id="s1"), EndOfQueue()):
+        q.put(msg)
+
+    out = _drain(_PassThroughWriter().start_writer(q, verbosity_level="INFO", poll_s=0.05))
+    assert out == ["Y:a"]

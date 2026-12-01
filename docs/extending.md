@@ -78,6 +78,8 @@ class MyStreamWriter(StreamWriterBase):
 
 `stream()` is called once per queue item. The pipeline handles threading and queue management; you only need to focus on the transformation.
 
+Override `on_slide_end(wsi_id)` to act when a slide is done. It is called once per slide, after that slide's last batch, and anything it yields is streamed like `stream()` output. The default does nothing.
+
 ---
 
 ## Custom MaterializeWriter

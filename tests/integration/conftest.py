@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import shutil
 import textwrap
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -67,3 +69,14 @@ def pyramid_slide(tmp_path_factory):
         tif.write(img_l1, tile=(256, 256), subfiletype=1, **opts)
 
     return str(path)
+
+
+@pytest.fixture(scope="module")
+def three_slides(tmp_path_factory, synthetic_slide):
+    """Three copies of the synthetic slide with distinct wsi ids."""
+    tmp = tmp_path_factory.mktemp("three_slides")
+    src = Path(synthetic_slide[0])
+    paths = [tmp / f"slide_{i}.tif" for i in range(3)]
+    for p in paths:
+        shutil.copy(src, p)
+    return [str(p) for p in paths]
