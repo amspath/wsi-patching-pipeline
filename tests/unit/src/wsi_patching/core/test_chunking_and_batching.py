@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from wsi_patching.core.chunking_and_batching import PatchExtractor, ReadWindowChunker, RegionReadAndBatch, TilePlanner
-from wsi_patching.core.types.types import RegionTask, Slide, SlideWithROIs, TilePlan
+from wsi_patching.core.types.types import EncodedCollatedPatchBatch, RegionTask, Slide, SlideWithROIs, TilePlan
 from wsi_patching.regions_of_interest.rois import BoxROI
 from wsi_patching.utils.meta_typing import PipelineContext
 
@@ -508,6 +508,27 @@ def test_region_read_and_batch_scales_coords_to_level0():
 
         list(r0(iter(tasks_l0)))
         assert recorded["xy"] == (50, 75), f"Expected unchanged coords (50, 75) for level-0 but got {recorded['xy']}."
+
+
+@patch("wsi_patching.core.chunking_and_batching.read_region", new=fake_read_region)
+def test_region_read_and_batch_sets_level0_scale_from_task_downsample():
+    task = RegionTask(
+        wsi_id="S",
+        wsi_path="/s",
+        wsi_dims=(64, 64),
+        level=1,
+        region=(0, 0, 32, 32),
+        tiles=[(0, 0), (16, 16)],
+        downsample=6.0,
+        resample_factor=1.5,
+    )
+    r = RegionReadAndBatch(batch_size=10, dtype=np.uint8)
+    r.attach_context(PipelineContext({"tile_size": 16, "level": 1, "use_gpu": False}))
+    r.validate()
+
+    (batch,) = list(r(iter([task])))
+    assert batch.level0_scale == 6.0
+    assert EncodedCollatedPatchBatch.from_collated_patch_batch(batch, "png", None).level0_scale == 6.0
 
 
 # ------------------- PatchExtractor (composite stage) -------------------
