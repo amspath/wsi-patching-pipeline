@@ -11,7 +11,7 @@ import numpy as np
 
 from wsi_patching.backends.fastslide import close_cached_slides
 from wsi_patching.core.types.types import EncodedCollatedPatchBatch
-from wsi_patching.core.types.util_types import EndOfQueue, EndOfStream
+from wsi_patching.core.types.util_types import EndOfQueue, EndOfStream, SlideFailed
 from wsi_patching.utils.audit import AuditRecorder, PipelineAuditAggregator, get_current_audit, set_current_audit
 from wsi_patching.utils.logging_config import LogLevel, init_logging
 from wsi_patching.utils.meta_typing import ContextAware, PipelineContext, StageMeta
@@ -724,8 +724,9 @@ def _producer_worker(
     init_logging(verbosity_level)
     profiler: Optional[Profiler] = None
     recorder: Optional[AuditRecorder] = None
+    error: Optional[str] = None
+    slide_id = Path(slide_path).stem
     try:
-        slide_id = Path(slide_path).stem
         profiler = Profiler(enabled=profile, slide_id=slide_id)
         set_current_profiler(profiler)
         recorder = AuditRecorder(enabled=audit, slide_id=slide_id)
@@ -745,6 +746,7 @@ def _producer_worker(
             _put_until_stopped(producer_queue, out, stop_event)
 
     except Exception as e:
+        error = f"{type(e).__name__}: {e}"
         if not gracefully_handle_producer_errors:
             logging.exception(f"Producer error: {e}", exc_info=True)
         if fail_box is not None:
@@ -764,7 +766,8 @@ def _producer_worker(
         set_current_profiler(None)
         set_current_audit(None)
 
-        _put_until_stopped(producer_queue, EndOfStream(wsi_id=Path(slide_path).stem), stop_event)
+        end = EndOfStream(wsi_id=slide_id) if error is None else SlideFailed(wsi_id=slide_id, error=error)
+        _put_until_stopped(producer_queue, end, stop_event)
 
 
 def _put_until_stopped(queue: Queue, item: Any, stop_event: Optional[Event]) -> None:

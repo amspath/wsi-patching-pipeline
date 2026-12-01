@@ -80,6 +80,8 @@ class MyStreamWriter(StreamWriterBase):
 
 Override `on_slide_end(wsi_id)` to act when a slide is done. It is called once per slide, after that slide's last batch, and anything it yields is streamed like `stream()` output. The default does nothing.
 
+Override `on_slide_failed(wsi_id, error)` to act when a producer fails on a slide. It is called instead of `on_slide_end` for that slide. Batches of that slide that were already streamed stay streamed. With `gracefully_handle_producer_errors=True` the other slides keep going. The default does nothing.
+
 ---
 
 ## Custom MaterializeWriter
