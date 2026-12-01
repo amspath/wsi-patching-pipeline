@@ -16,7 +16,8 @@ class StreamWriterBase(ContextAware, metaclass=WriterMeta):
     This is useful for large datasets that do not fit into memory, or for real-time processing
 
     Implementers override:
-      - write(self, batch: Any) -> None  # write a batch of items
+      - stream(self, batch: Any) -> Iterator[Any]         # yield items for a batch
+      - on_slide_end(self, wsi_id: str) -> Iterable[Any]  # optional; yield items after a slide's last batch
 
     Single-process usage: writer(it) will consume the iterable and write everything.
     Multi-process usage: writer.start_writer(queue) will block and consume messages from producers.
@@ -32,6 +33,10 @@ class StreamWriterBase(ContextAware, metaclass=WriterMeta):
     def stream(self, batch: Any) -> Iterator[Any]:
         """Stream a batch of items. Must be implemented by subclass."""
         raise NotImplementedError
+
+    def on_slide_end(self, wsi_id: str) -> Iterable[Any]:
+        """Called once per slide, after its last batch. Yielded items are streamed. Default: no-op."""
+        return ()
 
     def start_writer(
         self, queue: Queue, verbosity_level: LogLevel, stop_event: Optional[Event] = None, poll_s: float = 0.5
@@ -55,6 +60,8 @@ class StreamWriterBase(ContextAware, metaclass=WriterMeta):
 
                 if isinstance(msg, EndOfStream):
                     self.log.info("Received EndOfStream signal.")
+                    if msg.wsi_id is not None:
+                        yield from self.on_slide_end(msg.wsi_id)
                     continue
                 elif isinstance(msg, EndOfQueue):
                     self.log.info("Received EndOfQueue signal. Finishing writer.")

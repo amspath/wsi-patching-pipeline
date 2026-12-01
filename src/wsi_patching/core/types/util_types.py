@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from typing import Any, Dict, List, Union
+from typing import Any, Dict, List, Optional, Union
 
 import numpy as np
 
@@ -85,7 +85,9 @@ class MetaColStorage:
 
 @dataclass(frozen=True)
 class EndOfStream:
-    pass
+    """A producer finished a slide. `wsi_id` names the slide, or is None for a bare stream boundary."""
+
+    wsi_id: Optional[str] = None
 
 
 @dataclass(frozen=True)
