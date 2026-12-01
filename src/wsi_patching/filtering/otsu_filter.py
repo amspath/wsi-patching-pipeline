@@ -84,6 +84,8 @@ class OtsuFilter(Stage):
 
         for collated_patch_batch in it:
             in_sz = len(collated_patch_batch.patches)
+            if in_sz == 0:
+                continue
 
             patches = ensure_array_matches_use_gpu(collated_patch_batch.patches, use_gpu)
 
@@ -100,9 +102,9 @@ class OtsuFilter(Stage):
                 tissue_mask = gray >= thresholds[:, None, None]
 
             # 4) Coverage stats per patch
-            B = tissue_mask.shape[0]
-            tissue_pixel_count = tissue_mask.reshape(B, -1).sum(axis=1)
-            total_pixels = tissue_mask.shape[1] * tissue_mask.shape[2]
+            B, H, W = tissue_mask.shape
+            total_pixels = H * W
+            tissue_pixel_count = tissue_mask.reshape(B, total_pixels).sum(axis=1)
             tissue_fraction = tissue_pixel_count.astype(xp.float32) / float(total_pixels)
 
             # Optional filtering
@@ -123,6 +125,10 @@ class OtsuFilter(Stage):
                 f"(tissue_is_darker={self.tissue_is_darker}, num_bins={self.num_bins}, "
                 f"float_precision={self.float_precision}, min_tissue_fraction={self.min_tissue_fraction})"
             )
+
+            if len(collated_patch_batch.patches) == 0:
+                continue
+
             yield collated_patch_batch
 
     # ---- helpers (xp-native) ----
@@ -168,8 +174,8 @@ class OtsuFilter(Stage):
         -------
         thresholds : (B,) same dtype as `gray`, each in [0,1] (gray domain)
         """
-        B, _, _ = gray.shape
-        gray_flat = gray.reshape(B, -1)
+        B, H, W = gray.shape
+        gray_flat = gray.reshape(B, H * W)
 
         # Per-image normalization to [0,1] (robust to constants)
         g_min = gray_flat.min(axis=1)
@@ -187,7 +193,7 @@ class OtsuFilter(Stage):
         xp.clip(bin_idx, 0, num_bins - 1, out=bin_idx)
 
         # Batched histograms via offset bincount
-        bin_idx_flat = bin_idx.reshape(B, -1).astype(xp.int64, copy=False)
+        bin_idx_flat = bin_idx.reshape(B, H * W).astype(xp.int64, copy=False)
         offsets = (num_bins * xp.arange(B, dtype=xp.int64))[:, None]
         keys = (bin_idx_flat + offsets).ravel()
         counts_flat = xp.bincount(keys, minlength=B * num_bins)

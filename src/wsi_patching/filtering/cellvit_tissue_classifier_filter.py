@@ -55,6 +55,8 @@ class CellVitTissueClassifierFilter(Stage):
 
         for collated_patch_batch in it:
             patches = collated_patch_batch.patches  # (N,H,W,C) uint8, np or cp
+            if len(patches) == 0:
+                continue
 
             # Forward pass in chunks
             preds_list: List[torch.Tensor] = []

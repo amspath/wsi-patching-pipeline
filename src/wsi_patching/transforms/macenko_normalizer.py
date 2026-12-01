@@ -42,6 +42,9 @@ class MacenkoNormalizer(Stage):
 
     def __call__(self, it: Iterable[CollatedPatchBatch]) -> Iterable[CollatedPatchBatch]:
         for batch in it:
+            if len(batch.patches) == 0:
+                continue
+
             if not self._fitted:
                 self.fit(batch)
 

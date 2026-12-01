@@ -199,6 +199,9 @@ class ReinhardNormalizer(Stage):
             Same batches with ``batch.patches`` replaced by the normalized NHWC uint8 array.
         """
         for batch in it:
+            if len(batch.patches) == 0:
+                continue
+
             if self._xp is None:
                 self._xp = get_xp_backend(self.ctx["use_gpu"])
                 self._ref_mean = self._xp.asarray(self.lab_reference_mean, dtype=self._xp.float32)
@@ -225,7 +228,8 @@ class ReinhardNormalizer(Stage):
             lab = _rgb_to_lab(rgb_float, self._xp, rgb2xyz=self._rgb2xyz, white=self._white)  # (N, H, W, 3)
 
             # Compute per‑patch mean and std over spatial axes (H,W)
-            lab_flat = lab.reshape(len(lab), -1, 3)
+            N, H, W, _ = lab.shape
+            lab_flat = lab.reshape(N, H * W, 3)
             mean_lab = lab_flat.mean(axis=1)   # (N,3)
             std_lab = lab_flat.std(axis=1, ddof=1)  # (N,3)
 

@@ -97,6 +97,7 @@ class PenArtifactFilter(Stage):
     def __call__(self, it: Iterable[CollatedPatchBatch]) -> Iterable[CollatedPatchBatch]:
         """
         For each batch:
+          - Skip batches with no patches (e.g. an earlier filter dropped them all).
           - Ensure dtype uint8 (accept float32 in [0,255] and cast).
           - Compute per-pixel keep mask from LUTs + darkness guard.
           - Derive per-patch pen_fraction; drop patches exceeding `max_pen_fraction`.
@@ -108,6 +109,8 @@ class PenArtifactFilter(Stage):
 
         for collated_patch_batch in it:
             in_sz = len(collated_patch_batch.patches)
+            if in_sz == 0:
+                continue
 
             # Normalize dtype: prefer uint8 for LUT indexing
             if collated_patch_batch.patches.dtype != xp.uint8:
@@ -133,9 +136,9 @@ class PenArtifactFilter(Stage):
             pen = xp.logical_not(keep_final)  # [B,H,W] bool
 
             # Per-patch stats
-            Bsz = pen.shape[0]
-            pen_pixel_count = pen.reshape(Bsz, -1).sum(axis=1)  # xp integer (per patch)
-            total_pixels = pen.shape[1] * pen.shape[2]
+            Bsz, H, W = pen.shape
+            total_pixels = H * W
+            pen_pixel_count = pen.reshape(Bsz, total_pixels).sum(axis=1)  # xp integer (per patch)
             pen_fraction = pen_pixel_count.astype(xp.float32) / float(total_pixels)
 
             # Drop patches with too much pen content
@@ -150,6 +153,10 @@ class PenArtifactFilter(Stage):
                 f"batch_in={in_sz} batch_out={len(collated_patch_batch.patches)} "
                 f"(max_pen_fraction={self.max_pen_fraction})"
             )
+
+            if len(collated_patch_batch.patches) == 0:
+                continue
+
             yield collated_patch_batch
 
     # -------- helpers (xp-native) --------
