@@ -1,6 +1,8 @@
 import copy
 import logging
+import sys
 import threading
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from queue import Empty, Full, Queue
@@ -10,7 +12,7 @@ from typing import Any, Callable, Iterable, Iterator, List, Optional, Tuple, Uni
 import numpy as np
 
 from wsi_patching.backends.fastslide import close_cached_slides
-from wsi_patching.core.types.types import EncodedCollatedPatchBatch
+from wsi_patching.core.types.types import CollatedPatchBatch, EncodedCollatedPatchBatch
 from wsi_patching.core.types.util_types import EndOfQueue, EndOfStream, SlideFailed
 from wsi_patching.utils.audit import AuditRecorder, PipelineAuditAggregator, get_current_audit, set_current_audit
 from wsi_patching.utils.logging_config import LogLevel, init_logging
@@ -49,6 +51,49 @@ def _tname(t: Any) -> str:
         return t.__name__
     except Exception:
         return str(t)
+
+
+@contextmanager
+def _producer_stream(use_gpu: bool):
+    """Give this producer its own CUDA stream, at the highest priority the device offers.
+
+    On the legacy default stream a producer's kernels are ordered against every other
+    blocking stream in the process, so a model sharing the device stalls the patching
+    between batches. A non-blocking stream lets the GPU interleave the two, and the
+    priority gets patching's small kernels in ahead of a model's long ones.
+
+    Yields None when there is no GPU work, and nothing is ordered after the producer's
+    stream on its own -- consumers wait via `CollatedPatchBatch.wait_ready`.
+    """
+    if not use_gpu:
+        yield None
+        return
+
+    import cupy as cp
+
+    # CUDA clamps to the device's priority range, so this asks for the highest it has.
+    stream = cp.cuda.Stream(non_blocking=True, priority=-128)
+    with stream, _torch_on(stream):
+        try:
+            yield stream
+        finally:
+            stream.synchronize()
+
+
+@contextmanager
+def _torch_on(stream):
+    """Point torch at `stream` too, for stages that hand patches to a model.
+
+    Those stages read CuPy arrays through the array interface, which carries no stream,
+    so on torch's own stream their reads would race the producer that filled them.
+    Sharing one stream orders them, and lets the model work inherit the priority.
+    """
+    torch = sys.modules.get("torch")
+    if torch is None or not torch.cuda.is_available():
+        yield
+        return
+    with torch.cuda.stream(torch.cuda.ExternalStream(stream.ptr)):
+        yield
 
 
 def _signal_end_of_queue(queue: Queue, stop_event: Event) -> None:
@@ -739,11 +784,14 @@ def _producer_worker(
         pipe = Pipeline(local_stages, context=context)
         pipe._audit = audit
 
-        # sources ignore input
-        for out in pipe(iter(())):
-            if stop_event is not None and stop_event.is_set():
-                break
-            _put_until_stopped(producer_queue, out, stop_event)
+        with _producer_stream(bool(context and context.get("use_gpu"))) as stream:
+            # sources ignore input
+            for out in pipe(iter(())):
+                if stop_event is not None and stop_event.is_set():
+                    break
+                if stream is not None and isinstance(out, CollatedPatchBatch):
+                    out.ready_event = stream.record()
+                _put_until_stopped(producer_queue, out, stop_event)
 
     except Exception as e:
         error = f"{type(e).__name__}: {e}"

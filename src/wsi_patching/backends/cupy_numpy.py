@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Union
+from typing import TYPE_CHECKING, Tuple, Union
 
 try:
     import cupy as cp
@@ -40,6 +40,51 @@ def ensure_cupy(arr: Union[np.ndarray, "cp.ndarray"]) -> "cp.ndarray":
         return arr
     else:
         raise TypeError(f"Input must be a numpy.ndarray or cupy.ndarray, got {type(arr)}")
+
+
+def pinned_empty(shape, dtype) -> np.ndarray:
+    """Uninitialized page-locked host array, so copies to and from it can be asynchronous."""
+    if not _cupy_available:
+        raise ImportError("CuPy is not available. Please install CuPy to use this function.")
+    n = 1
+    for d in shape:
+        n *= int(d)
+    if n == 0:
+        return np.empty(shape, dtype)
+    return np.frombuffer(cp.cuda.alloc_pinned_memory(n * np.dtype(dtype).itemsize), dtype, n).reshape(shape)
+
+
+def fetch_host(*arrays: Union[np.ndarray, "cp.ndarray"]) -> Tuple[np.ndarray, ...]:
+    """Copy device arrays to the host under a single stream synchronization.
+
+    Every separate `.get()` waits for the device on its own, and each of those waits
+    queues behind whatever else is running on the GPU. Batching a stage's copies into
+    one wait is what keeps a GPU filter cheap next to a busy model. Arrays already on
+    the host are returned unchanged.
+    """
+    if not any(is_cupy(a) for a in arrays):
+        return arrays
+    staged = []
+    for a in arrays:
+        if not is_cupy(a):
+            staged.append((None, a))
+            continue
+        # Hold the contiguous source until the sync: its copy is still in flight.
+        src = cp.ascontiguousarray(a)
+        host = pinned_empty(src.shape, src.dtype)
+        src.get(out=host, blocking=False)
+        staged.append((src, host))
+    cp.cuda.get_current_stream().synchronize()
+    return tuple(host if src is None else host.copy() for src, host in staged)
+
+
+def device_index(mask: np.ndarray) -> "cp.ndarray":
+    """Device row indices for a host boolean mask.
+
+    Indexing a CuPy array with a device boolean mask has to count its True values on
+    the device first, which costs a synchronization. Integer indices do not.
+    """
+    return ensure_cupy(np.flatnonzero(mask))
 
 
 def is_cupy(arr: object) -> bool:

@@ -1,5 +1,5 @@
 from pathlib import Path
-from typing import Iterable, List, Union
+from typing import Iterable, Union
 
 import numpy as np
 
@@ -58,28 +58,16 @@ class CellVitTissueClassifierFilter(Stage):
             if len(patches) == 0:
                 continue
 
-            # Forward pass in chunks
-            preds_list: List[torch.Tensor] = []
-            probs_list: List[torch.Tensor] = []
-
             with torch.inference_mode():
-                t = self._preprocess_batch(patches)  # (B,3,S,S) on device
                 assert self.model is not None
-                logits = self.model(t)  # (B,4)
-                probs = torch.softmax(logits, dim=1)  # (B,4)
-                preds = torch.argmax(probs, dim=1)  # (B,)
-                preds_list.append(preds)
-                probs_list.append(probs)
+                probs = torch.softmax(self.model(self._preprocess_batch(patches)), dim=1)  # (N,4)
 
-            preds_all = torch.cat(preds_list, dim=0).detach().cpu().numpy()  # (N,)
+            # One host transfer: the class decision rides along with the probabilities.
+            probs_np = probs.cpu().numpy()
+            keep_mask = probs_np.argmax(axis=1) == 0  # class 0 == tissue -> keep
 
-            # Class 0 == tissue -> keep
-            keep_mask_np = preds_all == 0
-
-            probs_all = torch.cat(probs_list, dim=0).detach().cpu().numpy()  # (N,4)
-            collated_patch_batch.add_meta_column("cellvit_tissue_classifier_probs", np.round(probs_all, 2))
-
-            collated_patch_batch.filter_on_mask(keep_mask_np)
+            collated_patch_batch.add_meta_column("cellvit_tissue_classifier_probs", np.round(probs_np, 2))
+            collated_patch_batch.filter_on_mask(keep_mask)
 
             self.log.info(
                 f"Yielding: wsi={collated_patch_batch.wsi_id} in={len(patches)} "
@@ -89,11 +77,11 @@ class CellVitTissueClassifierFilter(Stage):
 
     def _preprocess_batch(self, batch_imgs: np.ndarray) -> torch.Tensor:
         """
-        batch_imgs: uint8 (B,H,W,C) NumPy
+        batch_imgs: uint8 (B,H,W,C) NumPy or CuPy; a CuPy batch is read in place on the device
         returns: float32 (B,3,S,S) Torch tensor on self._device
         """
-        t = torch.as_tensor(batch_imgs).permute(0, 3, 1, 2).float() / 255.0  # (B,3,H,W) on CPU
-        t = t.to(self._device, non_blocking=True)
+        t = torch.as_tensor(batch_imgs).to(self._device, non_blocking=True)
+        t = t.permute(0, 3, 1, 2).float() / 255.0  # (B,3,H,W)
         t = (t - self.mean) / self.std
         return t
 

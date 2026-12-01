@@ -11,17 +11,15 @@ from wsi_patching.utils.meta_typing import PipelineContext
 # -----------------------
 class _XPRecorder:
     """
-    A tiny NumPy-like 'xp' namespace that also records dtypes passed to asarray.
-    Provides just what the filter needs: float32/float64, asarray, ones, full, array_equal.
+    A tiny NumPy-like 'xp' namespace providing just what the filter needs:
+    float32/float64, asarray, ones, full, array_equal.
     """
 
     def __init__(self):
         self.float32 = np.float32
         self.float64 = np.float64
-        self._asarray_dtypes = []
 
     def asarray(self, x, dtype=None):
-        self._asarray_dtypes.append(dtype)
         return np.asarray(x, dtype=dtype)
 
     def ones(self, *args, **kwargs):
@@ -46,8 +44,8 @@ def patch_backends(monkeypatch, np_xp):
     import wsi_patching.filtering.low_contrast_background_filter as mod
 
     monkeypatch.setattr(mod, "ensure_array_matches_use_gpu", lambda arr, use_gpu: arr, raising=True)
-    # ensure_numpy: identity for tests
-    monkeypatch.setattr(mod, "ensure_numpy", lambda x: np.asarray(x), raising=True)
+    # fetch_host: identity for tests
+    monkeypatch.setattr(mod, "fetch_host", lambda *arrs: tuple(np.asarray(a) for a in arrs), raising=True)
     # get_xp_backend: return our numpy-like namespace
     monkeypatch.setattr(mod, "get_xp_backend", lambda use_gpu: np_xp, raising=True)
 
@@ -179,9 +177,7 @@ def test_all_filtered_yields_nothing(monkeypatch, patch_backends):
 
 
 def test_float_precision_controls_threshold_dtype(monkeypatch, np_xp, patch_backends):
-    """
-    Verifies the dtype passed to xp.asarray(...) when building `thr`.
-    """
+    """The recorded `range_threshold` column follows `float_precision`."""
     import wsi_patching.filtering.low_contrast_background_filter as mod
 
     B, H, W, C = 1, 2, 2, 3
@@ -190,32 +186,22 @@ def test_float_precision_controls_threshold_dtype(monkeypatch, np_xp, patch_back
 
     monkeypatch.setattr(mod.LowContrastBackgroundFilter, "_rgb_to_gray_xp", lambda self, imgs, xp: gray, raising=True)
 
-    # float64 path
-    before = len(np_xp._asarray_dtypes)
-    f64 = mod.LowContrastBackgroundFilter(range_threshold=0.2, float_precision="float64")
-    f64.attach_context(PipelineContext({"use_gpu": False}))
-    _ = list(
-        f64(
-            [
-                CollatedPatchBatch(
-                    patches=patches.copy(), wsi_id="id", coords=np.zeros((B, 2)), use_gpu=False, wsi_dims=(1024, 1024)
+    for precision, dtype in (("float64", np.float64), ("float32", np.float32)):
+        filt = mod.LowContrastBackgroundFilter(range_threshold=0.2, float_precision=precision)
+        filt.attach_context(PipelineContext({"use_gpu": False}))
+        out = next(
+            iter(
+                filt(
+                    [
+                        CollatedPatchBatch(
+                            patches=patches.copy(),
+                            wsi_id="id",
+                            coords=np.zeros((B, 2)),
+                            use_gpu=False,
+                            wsi_dims=(1024, 1024),
+                        )
+                    ]
                 )
-            ]
+            )
         )
-    )
-    assert np_xp._asarray_dtypes[before] == np.float64
-
-    # float32 path
-    before = len(np_xp._asarray_dtypes)
-    f32 = mod.LowContrastBackgroundFilter(range_threshold=0.2, float_precision="float32")
-    f32.attach_context(PipelineContext({"use_gpu": False}))
-    _ = list(
-        f32(
-            [
-                CollatedPatchBatch(
-                    patches=patches.copy(), wsi_id="id", coords=np.zeros((B, 2)), use_gpu=False, wsi_dims=(1024, 1024)
-                )
-            ]
-        )
-    )
-    assert np_xp._asarray_dtypes[before] == np.float32
+        assert out.metadata.get("range_threshold").dtype == dtype

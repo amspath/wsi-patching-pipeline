@@ -4,7 +4,7 @@ from typing import Any, Iterable, List, Literal, Optional, Tuple, Union, cast
 import cv2
 import numpy as np
 
-from wsi_patching.backends.cupy_numpy import get_xp_backend
+from wsi_patching.backends.cupy_numpy import get_xp_backend, pinned_empty
 from wsi_patching.backends.fastslide import read_region
 from wsi_patching.core.pipeline import Stage
 from wsi_patching.core.types.types import CollatedPatchBatch, RegionTask, Slide, SlideWithROIs, TilePlan
@@ -341,79 +341,100 @@ class RegionReadAndBatch(Stage):
             raise ValueError(f"Unknown edge_policy '{self.wsi_edge_policy}'")
 
     def __call__(self, it: Iterable[RegionTask]) -> Iterable[CollatedPatchBatch]:
-        xp = get_xp_backend(self.ctx["use_gpu"])
+        use_gpu = bool(self.ctx["use_gpu"])
+        xp = get_xp_backend(use_gpu)
         tile_size = int(self.ctx["tile_size"])
 
-        for task in it:
-            x0, y0, w, h = task.region
+        # Tiles are copied straight into the buffer the device reads from, and page-locked
+        # host memory lets that read run asynchronously. The buffers are locals, so each
+        # producer thread gets its own; `upload_done` keeps a refill off an in-flight copy.
+        shape = (self.batch_size, tile_size, tile_size, 3)
+        batch_buf = pinned_empty(shape, np.uint8) if use_gpu else np.empty(shape, np.uint8)
+        coords_buf = np.empty((self.batch_size, 2), dtype=np.int64)
+        upload_done = None
 
-            if self.roi_edge_policy == "read_from_image":
-                # Compute the minimum region size needed so that every tile can be fully
-                # sliced without running off the end of the read buffer.  Using
-                # `w % tile_size` is fragile: when w happens to be a multiple of
-                # tile_size the check is silently skipped even though the rightmost /
-                # bottom-most tiles may still extend well beyond w (e.g. tile_size=256,
-                # stride=192, ROI width=512 → last tile at x=384 needs 640 px but the
-                # read window is only 512 wide).
-                required_w = max(tx - x0 + tile_size for tx, ty in task.tiles)
-                required_h = max(ty - y0 + tile_size for tx, ty in task.tiles)
-                if w < required_w:
-                    w = min(required_w, task.wsi_dims[0] - x0)
-                if h < required_h:
-                    h = min(required_h, task.wsi_dims[1] - y0)
+        def flush(task, n: int):
+            nonlocal upload_done
+            batch, upload_done = self._make_batch_from_buf(task, coords_buf[:n], batch_buf[:n], xp)
+            yield batch
+            if upload_done is not None:
+                upload_done.synchronize()
 
-            # Convert level-N coordinates to level-0 for the read_region() call, which
-            # backend expects in level-0 space.
-            # round() gives the nearest integer, which is correct for both integer and
-            # non-integer downsample factors.
-            ds = task.downsample
-            x0_l0 = round(x0 * ds)
-            y0_l0 = round(y0 * ds)
+        try:
+            for task in it:
+                x0, y0, w, h = task.region
 
-            rf = task.resample_factor
-            if rf != 1.0:
-                read_w = round(w * rf)
-                read_h = round(h * rf)
-            else:
-                read_w, read_h = w, h
+                if self.roi_edge_policy == "read_from_image":
+                    # Compute the minimum region size needed so that every tile can be fully
+                    # sliced without running off the end of the read buffer.  Using
+                    # `w % tile_size` is fragile: when w happens to be a multiple of
+                    # tile_size the check is silently skipped even though the rightmost /
+                    # bottom-most tiles may still extend well beyond w (e.g. tile_size=256,
+                    # stride=192, ROI width=512 → last tile at x=384 needs 640 px but the
+                    # read window is only 512 wide).
+                    required_w = max(tx - x0 + tile_size for tx, ty in task.tiles)
+                    required_h = max(ty - y0 + tile_size for tx, ty in task.tiles)
+                    if w < required_w:
+                        w = min(required_w, task.wsi_dims[0] - x0)
+                    if h < required_h:
+                        h = min(required_h, task.wsi_dims[1] - y0)
 
-            region_img = read_region(task.wsi_path, x0_l0, y0_l0, read_w, read_h, task.level)
+                # Convert level-N coordinates to level-0 for the read_region() call, which
+                # backend expects in level-0 space.
+                # round() gives the nearest integer, which is correct for both integer and
+                # non-integer downsample factors.
+                ds = task.downsample
+                x0_l0 = round(x0 * ds)
+                y0_l0 = round(y0 * ds)
 
-            if rf != 1.0:
-                interp = _CV2_INTERPOLATION[self.ctx.get("resample_interpolation", "lanczos")]
-                region_img = cv2.resize(region_img, (w, h), interpolation=interp)
+                rf = task.resample_factor
+                if rf != 1.0:
+                    read_w = round(w * rf)
+                    read_h = round(h * rf)
+                else:
+                    read_w, read_h = w, h
 
-            n_tiles = len(task.tiles)
-            buf_size = min(n_tiles, self.batch_size)
-            batch_buf = np.empty((buf_size, tile_size, tile_size, 3), dtype=np.uint8)
-            coords_buf = np.empty((buf_size, 2), dtype=np.int64)
-            fill_idx = 0
+                region_img = read_region(task.wsi_path, x0_l0, y0_l0, read_w, read_h, task.level)
 
-            for tx, ty in task.tiles:
-                rx, ry = tx - x0, ty - y0
-                patch = region_img[ry : ry + tile_size, rx : rx + tile_size, :]
-                if patch.shape[:2] != (tile_size, tile_size):
-                    if self.wsi_edge_policy == "drop":
-                        continue
-                    patch = self._pad_to_tile_size(patch, tile_size, xp)
+                if rf != 1.0:
+                    interp = _CV2_INTERPOLATION[self.ctx.get("resample_interpolation", "lanczos")]
+                    region_img = cv2.resize(region_img, (w, h), interpolation=interp)
 
-                batch_buf[fill_idx] = patch
-                coords_buf[fill_idx, 0] = tx
-                coords_buf[fill_idx, 1] = ty
-                fill_idx += 1
+                fill_idx = 0
 
-                if fill_idx >= self.batch_size:
-                    yield self._make_batch_from_buf(task, coords_buf[:fill_idx], batch_buf[:fill_idx], xp)
-                    fill_idx = 0
+                for tx, ty in task.tiles:
+                    rx, ry = tx - x0, ty - y0
+                    patch = region_img[ry : ry + tile_size, rx : rx + tile_size, :]
+                    if patch.shape[:2] != (tile_size, tile_size):
+                        if self.wsi_edge_policy == "drop":
+                            continue
+                        patch = self._pad_to_tile_size(patch, tile_size, xp)
 
-            if fill_idx > 0:
-                yield self._make_batch_from_buf(task, coords_buf[:fill_idx], batch_buf[:fill_idx], xp)
+                    batch_buf[fill_idx] = patch
+                    coords_buf[fill_idx, 0] = tx
+                    coords_buf[fill_idx, 1] = ty
+                    fill_idx += 1
+
+                    if fill_idx >= self.batch_size:
+                        yield from flush(task, fill_idx)
+                        fill_idx = 0
+
+                if fill_idx > 0:
+                    yield from flush(task, fill_idx)
+        finally:
+            # A consumer that stops the stream early leaves the last upload still reading
+            # the staging buffer, which is released along with this frame.
+            if upload_done is not None:
+                upload_done.synchronize()
 
     def _make_batch_from_buf(self, task, coords_slice: np.ndarray, batch_slice: np.ndarray, xp):
-        # Both .copy() calls are mandatory: xp.asarray on CPU with matching dtype
-        # returns a view of the buffer, which is reused on the next batch iteration.
+        """Build a batch from the staging buffers, plus the event marking its upload done.
+
+        The coords .copy() is mandatory: xp.asarray on CPU with matching dtype returns a
+        view of the buffer, which is reused on the next batch iteration.
+        """
         coords_out = coords_slice.copy()
-        patches_xp = xp.asarray(batch_slice.copy(), dtype=self.dtype)
+        patches_xp, upload_done = self._upload(batch_slice, xp)
         cpb = CollatedPatchBatch(
             task.wsi_id,
             coords_out,
@@ -424,7 +445,21 @@ class RegionReadAndBatch(Stage):
         )
         for k, v in task.meta.items():
             cpb.add_meta_column(k, np.array([v] * len(coords_out)))
-        return cpb
+        return cpb, upload_done
+
+    def _upload(self, batch_slice: np.ndarray, xp):
+        """Move the staged patches onto the active backend, asynchronously on the GPU."""
+        if not self.ctx["use_gpu"]:
+            return xp.asarray(batch_slice.copy(), dtype=self.dtype), None
+
+        import cupy as cp
+
+        stream = cp.cuda.get_current_stream()
+        patches = cp.empty(batch_slice.shape, dtype=np.uint8)
+        patches.set(batch_slice, stream=stream)
+        done = cp.cuda.Event(block=False, disable_timing=True)
+        done.record(stream)
+        return patches.astype(self.dtype, copy=False), done
 
     def _pad_to_tile_size(self, patch, tile_size: int, xp_module):
         """Right/bottom pad to (tile_size, tile_size). Works for numpy or cupy arrays."""

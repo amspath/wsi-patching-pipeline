@@ -59,10 +59,11 @@ def test_init_and_validate_builds_luts_cpu():
     f.attach_context(PipelineContext({"use_gpu": False}))
     f.validate()
 
-    # Internal LUTs should be built
-    assert f._luts_red is not None
-    assert f._luts_green is not None
-    assert f._luts_blue is not None
+    # One (n_modes, 3, 256) bitset table plus a full-mask per mode
+    assert f._lut.shape == (3, 3, 256)
+    assert f._lut.dtype == np.uint32
+    assert f._full_masks.shape == (3,)
+    assert f._full_masks.tolist() == [(1 << 8) - 1, (1 << 15) - 1, (1 << 12) - 1]
 
 
 def test_validate_gpu_requires_cupy_or_skips():

@@ -1,7 +1,7 @@
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 
-from wsi_patching.backends.cupy_numpy import ensure_array_matches_use_gpu, is_cupy
+from wsi_patching.backends.cupy_numpy import device_index, is_cupy
 from wsi_patching.core.types.util_types import MetaColStorage
 from wsi_patching.utils.audit import get_current_audit
 
@@ -69,6 +69,11 @@ class CollatedPatchBatch:
     wsi_dims: Tuple[int, int]  # (W, H) of the whole slide at patched resolution
     level0_scale: float  # coords * level0_scale = level-0 pixels (read downsample * resample factor)
 
+    # Marks the point in the producer's CUDA stream where `patches` is complete. Set by
+    # the producer for GPU runs; None on CPU, or whenever the producer shared a stream
+    # with its consumer.
+    ready_event: Optional[Any] = None
+
     def __init__(
         self,
         wsi_id: str,
@@ -99,6 +104,30 @@ class CollatedPatchBatch:
     def __len__(self) -> int:
         return self.coords.shape[0]
 
+    def wait_ready(self, stream: Any = None) -> None:
+        """Wait until this batch's GPU work has landed. No-op when there is none.
+
+        Producers run on their own CUDA stream, so nothing a consumer does is ordered
+        after their work by default. With no `stream` this blocks the calling thread
+        until the patches are complete. Given a stream it makes that stream wait
+        instead, which leaves the host free to carry on: pass a CuPy stream, any
+        object following the CUDA stream protocol (`torch.cuda.current_stream()`), or
+        a raw stream pointer.
+        """
+        if self.ready_event is None:
+            return
+        if stream is None:
+            self.ready_event.synchronize()
+            return
+
+        import cupy as cp
+
+        if isinstance(stream, int):
+            stream = cp.cuda.ExternalStream(stream)
+        elif not isinstance(stream, cp.cuda.Stream):
+            stream = cp.cuda.Stream.from_external(stream)
+        stream.wait_event(self.ready_event)
+
     def add_meta_column(self, name: str, values: Any) -> None:
         self.metadata.add_column(name, values)
 
@@ -106,7 +135,7 @@ class CollatedPatchBatch:
         self.metadata.drop_column(name)
 
     def filter_on_mask(self, bool_mask: np.ndarray) -> None:
-        """In-place selection of rows using boolean mask.
+        """In-place selection of rows using a host boolean mask.
 
         Drops data from all fields where mask is False.
         """
@@ -115,16 +144,23 @@ class CollatedPatchBatch:
             raise TypeError("Boolean mask must be of type np.bool_")
         if bool_mask.shape[0] != n:
             raise ValueError("Boolean mask length mismatch")
+        if bool_mask.all():
+            # Nothing to drop, and re-indexing would copy every patch for nothing.
+            return
 
         # Audit hook: snapshot dropped rows' coords + metadata (the "why") before
         # they're discarded. No-op unless a run has auditing active.
         rec = get_current_audit()
-        if rec is not None and not bool(bool_mask.all()):
+        if rec is not None:
             drop_mask = ~bool_mask
             rec.record_meta(self.coords[drop_mask], self.metadata.take(drop_mask).get_all_row_wise())
 
         self.coords = self.coords[bool_mask]
-        self.patches = self.patches[ensure_array_matches_use_gpu(bool_mask, is_cupy(self.patches))]
+        # Boolean indexing of a device array has to count the mask on the device, which
+        # costs a synchronization; the host mask already gives us the row indices.
+        self.patches = (
+            self.patches.take(device_index(bool_mask), axis=0) if is_cupy(self.patches) else self.patches[bool_mask]
+        )
         self.metadata = self.metadata.take(bool_mask)
 
     def get(self, idx: int):

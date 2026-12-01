@@ -1,6 +1,7 @@
 from typing import Iterable, Sequence, Tuple
 
-from wsi_patching.backends.cupy_numpy import ensure_numpy, get_xp_backend, validate_xp_backend
+from wsi_patching.backends.cupy_numpy import fetch_host, get_xp_backend, validate_xp_backend
+from wsi_patching.backends.pixel_ops import pen_pixel_count
 from wsi_patching.core.pipeline import Stage
 from wsi_patching.core.types.types import CollatedPatchBatch
 from wsi_patching.utils.audit import Knob
@@ -21,7 +22,8 @@ class PenArtifactFilter(Stage):
         contains a bitmask where each bit represents one (r,g,b) threshold tuple.
       - For a pixel, we OR the three channel lookups; if all bits are set (== full_mask),
         the pixel *passes* that mode. A pixel is kept only if it passes all 3 modes,
-        or if it is very dark: (R+G+B) < 3*diff_thresh.
+        or if it is very dark: (R+G+B) < 3*diff_thresh. `pixel_ops.pen_pixel_count` runs
+        that test and counts the pen pixels per patch.
       - A patch is dropped when its fraction of *pen* pixels (i.e., pixels not kept) exceeds
         `max_pen_fraction`.
     """
@@ -79,10 +81,9 @@ class PenArtifactFilter(Stage):
         self.diff_thresh = float(diff_thresh)
         self.max_pen_fraction = float(max_pen_fraction)
 
-        # Mode-specific LUTs
-        self._luts_red = None
-        self._luts_green = None
-        self._luts_blue = None
+        # (n_modes, 3, 256) bitset LUTs and the per-mode all-bits-set masks
+        self._lut = None
+        self._full_masks = None
 
     def validate(self):
         """Resolve backend (NumPy/CuPy) and build LUTs once on that backend."""
@@ -105,7 +106,7 @@ class PenArtifactFilter(Stage):
         """
         use_gpu = bool(self.ctx["use_gpu"])
         xp = get_xp_backend(use_gpu)
-        thr3 = xp.float32(3.0 * self.diff_thresh)
+        dark_sum = 3.0 * self.diff_thresh
 
         for collated_patch_batch in it:
             in_sz = len(collated_patch_batch.patches)
@@ -116,42 +117,22 @@ class PenArtifactFilter(Stage):
             if collated_patch_batch.patches.dtype != xp.uint8:
                 collated_patch_batch.patches = collated_patch_batch.patches.astype(xp.uint8, copy=False)
 
-            # Split channels; shapes: [B,H,W]
-            R = collated_patch_batch.patches[..., 0]
-            G = collated_patch_batch.patches[..., 1]
-            B = collated_patch_batch.patches[..., 2]
-
-            # A pixel is kept if it passes all three modes
-            keep = (
-                self._mode_pass_xp(R, G, B, self._luts_red)
-                & self._mode_pass_xp(R, G, B, self._luts_green)
-                & self._mode_pass_xp(R, G, B, self._luts_blue)
-            )
-
-            # Darkness guard: keep very dark pixels even if they fail LUTs
-            sum_rgb = (R.astype(xp.uint16) + G.astype(xp.uint16) + B.astype(xp.uint16)).astype(xp.float32)
-            keep_final = xp.where(keep, True, sum_rgb < thr3)
-
-            # Pen mask is the inverse of keep_final
-            pen = xp.logical_not(keep_final)  # [B,H,W] bool
-
-            # Per-patch stats
-            Bsz, H, W = pen.shape
-            total_pixels = H * W
-            pen_pixel_count = pen.reshape(Bsz, total_pixels).sum(axis=1)  # xp integer (per patch)
-            pen_fraction = pen_pixel_count.astype(xp.float32) / float(total_pixels)
-
-            # Drop patches with too much pen content
+            patches = collated_patch_batch.patches
+            pen_count = pen_pixel_count(patches, self._lut, self._full_masks, dark_sum, xp)
+            pen_fraction = pen_count.astype(xp.float32) / float(patches.shape[1] * patches.shape[2])
             keep_batch_mask = pen_fraction <= self.max_pen_fraction
 
-            # Pipeline columns expect NumPy; convert explicitly at the boundary.
-            collated_patch_batch.add_meta_column("pen_fraction", ensure_numpy(pen_fraction))
-            collated_patch_batch.add_meta_column("pen_pixel_count", ensure_numpy(pen_pixel_count))
-            collated_patch_batch.filter_on_mask(ensure_numpy(keep_batch_mask))
+            # One device-to-host wait for the whole stage, not one per column.
+            pen_fraction, pen_count, keep_batch_mask = fetch_host(pen_fraction, pen_count, keep_batch_mask)
+            collated_patch_batch.add_meta_column("pen_fraction", pen_fraction)
+            collated_patch_batch.add_meta_column("pen_pixel_count", pen_count)
+            collated_patch_batch.filter_on_mask(keep_batch_mask)
 
             self.log.info(
-                f"batch_in={in_sz} batch_out={len(collated_patch_batch.patches)} "
-                f"(max_pen_fraction={self.max_pen_fraction})"
+                "batch_in=%d batch_out=%d (max_pen_fraction=%s)",
+                in_sz,
+                len(collated_patch_batch.patches),
+                self.max_pen_fraction,
             )
 
             if len(collated_patch_batch.patches) == 0:
@@ -161,10 +142,14 @@ class PenArtifactFilter(Stage):
 
     # -------- helpers (xp-native) --------
     def _build_all_luts_xp(self, xp):
-        """Build LUT triplets for each mode directly on the active xp backend."""
-        self._luts_red = self._build_mode_luts_xp(self._RED_PARAMS, "red", xp)
-        self._luts_green = self._build_mode_luts_xp(self._GREEN_PARAMS, "green", xp)
-        self._luts_blue = self._build_mode_luts_xp(self._BLUE_PARAMS, "blue", xp)
+        """Stack every mode's LUT triplet into one (n_modes, 3, 256) table on this backend."""
+        modes = [
+            self._build_mode_luts_xp(self._RED_PARAMS, "red", xp),
+            self._build_mode_luts_xp(self._GREEN_PARAMS, "green", xp),
+            self._build_mode_luts_xp(self._BLUE_PARAMS, "blue", xp),
+        ]
+        self._lut = xp.stack([xp.stack(luts) for luts, _ in modes])
+        self._full_masks = xp.asarray([full for _, full in modes], dtype=xp.uint32)
 
     @staticmethod
     def _build_mode_luts_xp(params: Sequence[Tuple[int, int, int]], mode: str, xp):
@@ -172,7 +157,7 @@ class PenArtifactFilter(Stage):
         Build per-channel LUTs for a mode as bitsets:
           - Each LUT is length-256 (one entry per 8-bit channel value).
           - Each bit in the uint32 entry corresponds to one (r,g,b) threshold tuple.
-          - For a pixel/channel value, set a bit if the tuple’s condition is met.
+          - For a pixel/channel value, set a bit if the tuple's condition is met.
         """
         P = len(params)
         if P > 32:
@@ -213,17 +198,4 @@ class PenArtifactFilter(Stage):
             else:
                 raise ValueError(mode)
 
-        return (lutR, lutG, lutB, full_mask)
-
-    @staticmethod
-    def _mode_pass_xp(R, G, B, luts):
-        """
-        For a given mode, return a boolean mask where each pixel passes that mode.
-        Implementation:
-          - Gather bitsets from LUTs for the pixel's R/G/B values.
-          - OR the three bitsets; a bit is set if any channel satisfies that tuple.
-          - Pixel passes the mode if *all* bits are set (i.e., equals full_mask).
-        """
-        lutR, lutG, lutB, full_mask = luts
-        m = lutR[R] | lutG[G] | lutB[B]
-        return m == full_mask
+        return (lutR, lutG, lutB), full_mask
