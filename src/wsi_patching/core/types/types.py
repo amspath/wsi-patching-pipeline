@@ -67,6 +67,7 @@ class CollatedPatchBatch:
     patches: Union[np.ndarray, "cp.ndarray"]  # (N, ...)
     metadata: MetaColStorage
     wsi_dims: Tuple[int, int]  # (W, H) of the whole slide at patched resolution
+    level0_scale: float  # coords * level0_scale = level-0 pixels (read downsample * resample factor)
 
     def __init__(
         self,
@@ -76,11 +77,13 @@ class CollatedPatchBatch:
         use_gpu: bool,
         wsi_dims: Tuple[int, int],
         metadata: Optional[MetaColStorage] = None,
+        level0_scale: float = 1.0,
     ):
         self.wsi_id = wsi_id
         self.coords = coords
         self.patches = patches
         self.wsi_dims = wsi_dims
+        self.level0_scale = level0_scale
 
         if metadata is not None:
             self.metadata = metadata
@@ -151,6 +154,7 @@ class EncodedCollatedPatchBatch(CollatedPatchBatch):
             use_gpu=is_cupy(batch.patches),
             wsi_dims=batch.wsi_dims,
             metadata=batch.metadata,
+            level0_scale=batch.level0_scale,
         )
         obj.encoding = encoding
         obj.encoded_patches = encoded_patches
