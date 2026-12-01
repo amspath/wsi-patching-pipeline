@@ -1,5 +1,5 @@
 import collections.abc as cabc
-from typing import Any, Iterable, Union, get_args, get_origin
+from typing import Any, Dict, Iterable, Union, get_args, get_origin, get_type_hints
 
 
 class StageMeta(type):
@@ -33,12 +33,40 @@ class WriterMeta(type):
 def _infer_types_from_annotations(func, in_key=None, out_key=None, default_in=object, default_out=object):
     in_t, out_t = default_in, default_out
     if func and hasattr(func, "__annotations__"):
-        ann = func.__annotations__
+        ann = _resolved_annotations(func)
         if in_key:
             in_t = _iter_payload(ann.get(in_key)) or in_t
         if out_key:
             out_t = _iter_payload(ann.get(out_key)) or out_t
     return in_t, out_t
+
+
+def _resolved_annotations(func) -> Dict[str, Any]:
+    """`func.__annotations__` with forward references evaluated where they can be.
+
+    Under `from __future__ import annotations` every annotation arrives as a string, and
+    a string never matches the class it names when the pipeline checks stage types. An
+    annotation that cannot be resolved -- one naming a class defined further down its
+    module, or local to a function -- keeps its raw value, so defining the class still
+    works and only its type check is left to report the problem.
+    """
+    raw = getattr(func, "__annotations__", None) or {}
+    try:
+        return get_type_hints(func, include_extras=True)
+    except Exception:
+        # One unresolvable annotation anywhere in the signature fails the whole call,
+        # so fall back to resolving each on its own.
+        namespace = getattr(func, "__globals__", {})
+        return {key: _evaluate(value, namespace) for key, value in raw.items()}
+
+
+def _evaluate(annotation: Any, namespace: Dict[str, Any]) -> Any:
+    if not isinstance(annotation, str):
+        return annotation
+    try:
+        return eval(annotation, namespace)
+    except Exception:
+        return annotation
 
 
 class PipelineContext(dict):
