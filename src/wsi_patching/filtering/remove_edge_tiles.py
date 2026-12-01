@@ -62,6 +62,9 @@ class RemoveEdgeTiles(Stage):
         tile_size = int(self.ctx["tile_size"])
 
         for batch in it:
+            if len(batch.patches) == 0:
+                continue
+
             # Attach the metric for every row (the audit needs it even at depth=0).
             edge_distance = _edge_distance(batch.coords, batch.wsi_dims, tile_size)
             batch.add_meta_column("edge_distance", edge_distance)

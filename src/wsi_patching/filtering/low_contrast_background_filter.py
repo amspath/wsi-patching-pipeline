@@ -66,14 +66,17 @@ class LowContrastBackgroundFilter(Stage):
         thr = xp.asarray(self.range_threshold, dtype=xp.float32 if self.float_precision == "float32" else xp.float64)
 
         for collated_patch_batch in it:
+            if len(collated_patch_batch.patches) == 0:
+                continue
+
             patches = ensure_array_matches_use_gpu(collated_patch_batch.patches, use_gpu)
 
             # 1) RGB/RGBA -> grayscale in [0,1]
             gray = self._rgb_to_gray_xp(patches, xp)
 
             # 2) Per-patch min/max and dynamic range
-            B = gray.shape[0]
-            gray_flat = gray.reshape(B, -1)
+            B, H, W = gray.shape
+            gray_flat = gray.reshape(B, H * W)
             g_min = gray_flat.min(axis=1)  # (B,)
             g_max = gray_flat.max(axis=1)  # (B,)
             g_range = (g_max - g_min).astype(gray.dtype)  # (B,)
