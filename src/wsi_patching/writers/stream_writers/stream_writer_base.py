@@ -3,7 +3,7 @@ from queue import Empty, Queue
 from threading import Event
 from typing import Any, Iterable, Iterator, Optional
 
-from wsi_patching.core.types.util_types import EndOfQueue, EndOfStream
+from wsi_patching.core.types.util_types import EndOfQueue, EndOfStream, SlideFailed
 from wsi_patching.utils.logging_config import LogLevel, init_logging
 from wsi_patching.utils.meta_typing import ContextAware, WriterMeta
 
@@ -18,6 +18,7 @@ class StreamWriterBase(ContextAware, metaclass=WriterMeta):
     Implementers override:
       - stream(self, batch: Any) -> Iterator[Any]         # yield items for a batch
       - on_slide_end(self, wsi_id: str) -> Iterable[Any]  # optional; yield items after a slide's last batch
+      - on_slide_failed(self, wsi_id: str, error: str) -> Iterable[Any]  # optional; yield items when a slide fails
 
     Single-process usage: writer(it) will consume the iterable and write everything.
     Multi-process usage: writer.start_writer(queue) will block and consume messages from producers.
@@ -36,6 +37,13 @@ class StreamWriterBase(ContextAware, metaclass=WriterMeta):
 
     def on_slide_end(self, wsi_id: str) -> Iterable[Any]:
         """Called once per slide, after its last batch. Yielded items are streamed. Default: no-op."""
+        return ()
+
+    def on_slide_failed(self, wsi_id: str, error: str) -> Iterable[Any]:
+        """Called instead of `on_slide_end` when a producer fails on a slide. Yielded items are streamed.
+
+        Batches of that slide streamed before the failure are not retracted. Default: no-op.
+        """
         return ()
 
     def start_writer(
@@ -58,6 +66,10 @@ class StreamWriterBase(ContextAware, metaclass=WriterMeta):
                         break
                     continue
 
+                if isinstance(msg, SlideFailed):
+                    self.log.info(f"Received SlideFailed for {msg.wsi_id}: {msg.error}")
+                    yield from self.on_slide_failed(msg.wsi_id, msg.error)
+                    continue
                 if isinstance(msg, EndOfStream):
                     self.log.info("Received EndOfStream signal.")
                     if msg.wsi_id is not None:

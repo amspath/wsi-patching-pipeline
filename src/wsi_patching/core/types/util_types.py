@@ -91,5 +91,12 @@ class EndOfStream:
 
 
 @dataclass(frozen=True)
+class SlideFailed(EndOfStream):
+    """A producer failed on slide `wsi_id` and ends its stream early. `error` describes the failure."""
+
+    error: str = ""
+
+
+@dataclass(frozen=True)
 class EndOfQueue:
     pass

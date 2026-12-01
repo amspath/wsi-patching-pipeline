@@ -4,7 +4,7 @@ from typing import Any, Iterable
 
 import pytest
 
-from wsi_patching.core.types.util_types import EndOfQueue, EndOfStream
+from wsi_patching.core.types.util_types import EndOfQueue, EndOfStream, SlideFailed
 from wsi_patching.writers.stream_writers.stream_writer_base import StreamWriterBase
 
 
@@ -121,6 +121,29 @@ def test_on_slide_end_yields_after_end_of_stream_with_id():
 def test_default_on_slide_end_is_noop():
     q = Queue()
     for msg in (["a"], EndOfStream(wsi_id="s1"), EndOfQueue()):
+        q.put(msg)
+
+    out = _drain(_PassThroughWriter().start_writer(q, verbosity_level="INFO", poll_s=0.05))
+    assert out == ["Y:a"]
+
+
+class _SlideFailedWriter(_SlideEndWriter):
+    def on_slide_failed(self, wsi_id: str, error: str):
+        yield f"FAIL:{wsi_id}:{error}"
+
+
+def test_slide_failed_calls_on_slide_failed_not_on_slide_end():
+    q = Queue()
+    for msg in (["a"], SlideFailed(wsi_id="s1", error="boom"), EndOfStream(wsi_id="s2"), EndOfQueue()):
+        q.put(msg)
+
+    out = _drain(_SlideFailedWriter().start_writer(q, verbosity_level="INFO", poll_s=0.05))
+    assert out == ["Y:a", "FAIL:s1:boom", "END:s2"]
+
+
+def test_default_on_slide_failed_is_noop():
+    q = Queue()
+    for msg in (SlideFailed(wsi_id="s1", error="boom"), ["a"], EndOfQueue()):
         q.put(msg)
 
     out = _drain(_PassThroughWriter().start_writer(q, verbosity_level="INFO", poll_s=0.05))
