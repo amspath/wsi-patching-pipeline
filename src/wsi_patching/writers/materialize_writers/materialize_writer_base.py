@@ -3,6 +3,7 @@ from queue import Empty, Queue
 from threading import Event
 from typing import Any, Optional
 
+from wsi_patching.core.types.types import CollatedPatchBatch
 from wsi_patching.core.types.util_types import EndOfQueue, EndOfStream
 from wsi_patching.utils.logging_config import LogLevel, init_logging
 from wsi_patching.utils.meta_typing import ContextAware, WriterMeta
@@ -80,6 +81,10 @@ class MaterializeWriterBase(ContextAware, metaclass=WriterMeta):
                 if isinstance(msg, EndOfStream):
                     self.on_end_of_stream()
                     continue
+                # The producer ran on its own CUDA stream; nothing here is ordered after
+                # it until we wait.
+                if isinstance(msg, CollatedPatchBatch):
+                    msg.wait_ready()
                 self.write(msg)
         except KeyboardInterrupt:
             pass

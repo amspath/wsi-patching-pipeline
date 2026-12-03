@@ -124,3 +124,78 @@ PNGEncoder.isolated                    640            1.440s          2.412ms
 ```
 
 Only stages that explicitly call `self.get_current_profiler()` and `prof.add_time(...)` appear in the profile. The built-in stages do this for you. See [Extending — Profiling](extending.md#profiling-your-component) for how to add it to custom stages.
+
+---
+
+## Sharing the GPU with a model
+
+A `use_gpu=True` pipeline is built to run next to a model on the same device: patch and
+filter on one side, inference on the other. Two things make that work.
+
+**Each producer gets its own CUDA stream.** On the legacy default stream a producer's
+kernels are ordered against every other blocking stream in the process, so a model
+sharing the device stalls the patching between batches. Producers instead run on a
+non-blocking stream at the highest priority the device offers, which lets the GPU
+interleave patching with inference and gets patching's small kernels in ahead of a
+model's long ones. Nothing to configure: it happens whenever `use_gpu=True`.
+
+**Each batch carries the point in that stream where its patches are complete.** Because
+producers are on their own stream, nothing a consumer does is ordered after them until
+it waits. The built-in writers wait for you, on the host, before calling `stream()` or
+`write()`. In a custom writer that runs its own GPU work you can wait on the GPU
+instead, which leaves the host free:
+
+```python
+class Embed(StreamWriterBase):
+    def stream(self, batch: CollatedPatchBatch):
+        batch.wait_ready(torch.cuda.current_stream())  # no host sync
+        yield self.model(torch.as_tensor(batch.patches).permute(0, 3, 1, 2).float())
+```
+
+`wait_ready()` takes a CuPy stream, anything following the CUDA stream protocol (a
+`torch.cuda.Stream`), or a raw stream pointer; with no argument it blocks the calling
+thread instead. It is a no-op on CPU pipelines, where `batch.ready_event` is `None`.
+
+A stage *inside* the pipeline needs none of this. Stages run in the producer thread, and
+torch is pointed at the producer's stream for the duration, so a model used as a filter
+(`CellVitTissueClassifierFilter`, say) is ordered against the patching automatically and
+inherits its priority.
+
+!!! tip "Measuring it"
+    `benchmarks/gpu_contention_bench.py` times patching on its own, next to a model that
+    saturates the GPU, and feeding a model one forward pass per batch. Run it after
+    changing anything on the GPU path.
+
+### What costs throughput
+
+Every device-to-host copy waits for the GPU, and that wait queues behind whatever else
+is running, so syncs -- not copies -- are what a busy device makes expensive. The
+built-in GPU stages keep to one wait per batch: they compute every statistic, then fetch
+them together with `fetch_host`. Custom stages should do the same.
+
+```python
+from wsi_patching.backends.cupy_numpy import fetch_host
+
+score = ...          # (B,) on the device
+keep = score >= self.threshold
+score, keep = fetch_host(score, keep)       # one wait, not two
+batch.add_meta_column("score", score)
+batch.filter_on_mask(keep)
+```
+
+`filter_on_mask` takes a host mask and returns immediately when it keeps everything, so
+a filter that drops nothing costs nothing.
+
+Keep per-pixel work in a single pass as well. Written as array expressions, a per-pixel
+formula allocates and re-reads a whole batch-sized temporary per step, which moves an
+order of magnitude more memory than the patches themselves and leaves that much more work
+to contend with. Every built-in stage that touches pixels does it in one fused kernel
+instead, each next to the stage that uses it: the per-patch histogram in `OtsuFilter`, the
+LUT lookup in `PenArtifactFilter`, the sRGB/Lab round trip in `ReinhardNormalizer`, the
+stain projection in `MacenkoNormalizer`. `wsi_patching.backends.pixel_ops` holds the two
+that more than one stage shares, grayscale conversion and per-patch min/max. Read any of
+them for the pattern before writing array expressions over patches.
+
+A stage that hands patches to host code needs the same discipline in reverse. `PNGEncoder`
+fetches the whole batch once and encodes from the host copy; fetching per patch instead
+would wait on the device once per patch, from every worker thread.

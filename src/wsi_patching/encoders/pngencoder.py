@@ -6,7 +6,7 @@ from typing import Iterable, List, Optional
 import numpy as np
 from PIL import Image
 
-from wsi_patching.backends.cupy_numpy import ensure_numpy
+from wsi_patching.backends.cupy_numpy import fetch_host
 from wsi_patching.core.pipeline import Stage
 from wsi_patching.core.types.types import CollatedPatchBatch, EncodedCollatedPatchBatch
 
@@ -17,6 +17,7 @@ class PNGEncoder(Stage):
     Output items contain: "__key__", "sample_bytes", "json_bytes"
 
     Speedups vs. baseline:
+    - One host transfer per batch, so a GPU batch costs one wait instead of one per patch.
     - Threaded encoding across patches (libpng releases GIL).
     - Lower compress_level (1) for big throughput gains.
     - Use frombuffer for 'L'/'RGB'/'RGBA' to avoid an extra copy.
@@ -30,12 +31,10 @@ class PNGEncoder(Stage):
 
     @staticmethod
     def _to_uint8_numpy(patch) -> np.ndarray:
-        # Move from CuPy to NumPy if needed, then ensure contiguous uint8.
-        arr = ensure_numpy(patch)
+        arr = patch
         if arr.dtype != np.uint8:
             # clip + astype in C (fast)
             arr = np.clip(arr, 0, 255).astype(np.uint8, copy=False)
-        # some GPU→CPU transfers yield non-contiguous; enforce C-order
         if not arr.flags.c_contiguous:
             arr = np.ascontiguousarray(arr)
         return arr
@@ -65,8 +64,11 @@ class PNGEncoder(Stage):
         # Single thread pool reused across all batches in this call
         with ThreadPoolExecutor(max_workers=self.threads) as ex:
             for batch in it:
+                # One device-to-host wait for the batch. Encoding per patch from the
+                # device instead would wait once per patch, from every worker thread.
+                (patches,) = fetch_host(batch.patches, copy=False)
                 # ex.map preserves order → aligns with batch.coords/indexing
-                encoded: List[bytes] = list(ex.map(self._encode_one, batch.patches))
+                encoded: List[bytes] = list(ex.map(self._encode_one, patches))
                 yield EncodedCollatedPatchBatch.from_collated_patch_batch(
                     batch, encoding="PNG", encoded_patches=encoded
                 )

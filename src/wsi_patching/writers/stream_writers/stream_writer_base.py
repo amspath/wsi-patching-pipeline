@@ -3,6 +3,7 @@ from queue import Empty, Queue
 from threading import Event
 from typing import Any, Iterable, Iterator, Optional
 
+from wsi_patching.core.types.types import CollatedPatchBatch
 from wsi_patching.core.types.util_types import EndOfQueue, EndOfStream, SlideFailed
 from wsi_patching.utils.logging_config import LogLevel, init_logging
 from wsi_patching.utils.meta_typing import ContextAware, WriterMeta
@@ -79,7 +80,12 @@ class StreamWriterBase(ContextAware, metaclass=WriterMeta):
                     self.log.info("Received EndOfQueue signal. Finishing writer.")
                     break
                 else:
-                    self.log.debug(f"Received batch of size {len(msg)}")
+                    self.log.debug("Received batch of size %d", len(msg))
+                    # The producer ran on its own CUDA stream; nothing here is ordered
+                    # after it until we wait. Override `stream` and call
+                    # `batch.wait_ready(<your stream>)` to wait on the GPU instead.
+                    if isinstance(msg, CollatedPatchBatch):
+                        msg.wait_ready()
                     for item in self.stream(msg):
                         yield item
 

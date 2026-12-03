@@ -8,7 +8,7 @@ A pragmatic pipeline for streaming whole-slide image (WSI) patches with region p
 - Streaming, regionized tiling of WSIs.
 - Per-slide producers (theading) feeding a bounded queue.
 - Single writer process for continuous writing in the sink (i.e. to a webdataset, or numpy arrays).
-- Batched GPU steps.
+- Batched GPU steps, on a per-producer CUDA stream so patching keeps its throughput next to a model on the same device.
 - Built-in isolated stage profiling per slide + aggregated stats.
 - Auditing + interactive visualization of what each stage keeps vs. drops (great for tuning).
 

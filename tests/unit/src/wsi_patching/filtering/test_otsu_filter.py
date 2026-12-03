@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 
 from wsi_patching.core.types.types import CollatedPatchBatch
+from wsi_patching.filtering import otsu_filter as ops
 from wsi_patching.filtering.otsu_filter import OtsuFilter
 from wsi_patching.utils.meta_typing import PipelineContext
 
@@ -179,3 +180,31 @@ def test_min_tissue_fraction_filters(monkeypatch, patch_backends):
     np.testing.assert_array_equal(out.metadata.get("tissue_pixel_count"), np.array([4]))
     np.testing.assert_allclose(out.metadata.get("tissue_fraction"), np.array([1.0], dtype=np.float32))
     np.testing.assert_allclose(out.metadata.get("otsu_threshold"), np.array([0.6], dtype=np.float32))
+
+
+def test_bin_counts_spreads_over_the_full_range():
+    gray = np.linspace(0, 1, 64, dtype=np.float32).reshape(1, 8, 8)
+    counts = ops.bin_counts(gray, np.float32([0.0]), np.float32([1.0]), 4, np)
+    assert counts.shape == (1, 4)
+    assert counts.sum() == 64
+    np.testing.assert_array_equal(counts[0], [16, 16, 16, 16])
+
+
+def test_bin_counts_clamps_outside_the_rescaled_range():
+    gray = np.array([[[-1.0, 0.5, 2.0]]], dtype=np.float32)
+    counts = ops.bin_counts(gray, np.float32([0.0]), np.float32([1.0]), 4, np)
+    np.testing.assert_array_equal(counts[0], [1, 1, 0, 1])
+
+
+# ---- pen_pixel_count ----
+
+
+@pytest.mark.parametrize("n_bins", [4, 256, ops._MAX_SHARED_BINS * 2])
+def test_bin_counts_matches_cpu(gpu, n_bins):
+    rng = np.random.default_rng(1)
+    gray = rng.random((3, 16, 16), dtype=np.float32)
+    lo, hi = ops.patch_minmax(gray)
+    span = np.maximum(hi - lo, np.float32(1e-12))
+    host = ops.bin_counts(gray, lo, span, n_bins, np)
+    device = ops.bin_counts(gpu.asarray(gray), gpu.asarray(lo), gpu.asarray(span), n_bins, gpu)
+    np.testing.assert_array_equal(device.get(), host)

@@ -1,6 +1,9 @@
+from functools import lru_cache
 from typing import Any, Iterable, Optional, Tuple
 
-from wsi_patching.backends.cupy_numpy import get_xp_backend
+import numpy as np
+
+from wsi_patching.backends.cupy_numpy import get_xp_backend, is_cupy
 from wsi_patching.core.pipeline import Stage
 from wsi_patching.core.types.types import CollatedPatchBatch
 
@@ -24,6 +27,7 @@ class MacenkoNormalizer(Stage):
 
         self._fitted = False
         self._H_mat: Any = None  # xp.ndarray (3,2)
+        self._pinv_H: Any = None  # xp.ndarray (2,3)
         self._max_sat: Any = None  # xp.ndarray (2,1)
         self._xp: Any = None  # module: numpy or cupy
 
@@ -49,18 +53,7 @@ class MacenkoNormalizer(Stage):
                 self.fit(batch)
 
             patches = _ensure_rgb_uint8_nhwc(batch.patches, self._xp)
-            N, Hh, Ww, _ = patches.shape
-
-            flat = patches.reshape(-1, 3)
-            OD = _to_OD(flat, self.I0, self._xp)  # (N*H*W, 3)
-
-            C, *_ = self._xp.linalg.lstsq(self._H_mat, OD.T, rcond=None)
-
-            denom = self._xp.clip(self._max_sat.reshape(-1, 1), 1e-6, None)
-            C_norm = self._xp.clip(C / denom, 0.0, 1.0)
-
-            OD_hat = (self._H_mat @ C_norm).T  # (N*H*W, 3)
-            normalized = _from_OD(OD_hat, self.I0, self._xp).reshape(N, Hh, Ww, 3)
+            normalized = macenko_apply(patches, self._H_mat, self._pinv_H, self._max_sat, self.I0, self._xp)
 
             batch.patches = normalized
 
@@ -76,6 +69,9 @@ class MacenkoNormalizer(Stage):
         H_mat, max_sat = self._macenko_fit_from_batch_xp(patches_u8_nhwc=batch.patches)
 
         self._H_mat = H_mat
+        # The per-batch projection is a least-squares solve against a full-rank (3,2);
+        # its solution is the pseudo-inverse, so inverting once turns it into a matmul.
+        self._pinv_H = self._xp.linalg.pinv(H_mat)
         self._max_sat = max_sat
         self._fitted = True
 
@@ -163,16 +159,56 @@ def _to_OD(flat_rgb_u8, I0: int, xp):
     return -xp.log(rgb / float(I0))
 
 
-def _from_OD(OD, I0: int, xp):
-    """
-    Convert optical density (OD) back to RGB uint8.
+@lru_cache(maxsize=1)
+def _macenko_kernel():
+    import cupy as cp
 
-    Args:
-        OD: Array of shape (N, 3), optical density values.
-        I0: Reference/white intensity (typically 255).
-    """
-    white_intensity = float(I0)
+    return cp.ElementwiseKernel(
+        "raw uint8 rgb, raw float32 pinv_h, raw float32 h_mat, raw float32 denom, float32 i0",
+        "raw uint8 out",
+        """
+        float od[3];
+        for (int c = 0; c < 3; ++c) {
+            float v = (float)rgb[i * 3 + c];
+            od[c] = -logf(fminf(fmaxf(v, 1.0f), i0) / i0);
+        }
+        float conc[2];
+        for (int k = 0; k < 2; ++k) {
+            float v = (pinv_h[k * 3] * od[0] + pinv_h[k * 3 + 1] * od[1] + pinv_h[k * 3 + 2] * od[2]) / denom[k];
+            conc[k] = v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
+        }
+        for (int c = 0; c < 3; ++c) {
+            float v = expf(-(h_mat[c * 2] * conc[0] + h_mat[c * 2 + 1] * conc[1])) * i0;
+            out[i * 3 + c] = (unsigned char)(v < 0.0f ? 0.0f : (v > 255.0f ? 255.0f : v));
+        }
+        """,
+        "wsi_macenko_apply",
+    )
 
-    intensity_float = xp.exp(-OD) * white_intensity
-    rgb_uint8 = xp.clip(intensity_float, 0.0, 255.0).astype(xp.uint8)
-    return rgb_uint8
+
+def macenko_apply(patches, h_mat, pinv_h, max_sat, i0: float, xp):
+    """Project (B,H,W,3) uint8 patches onto the fitted stain matrix and back to uint8.
+
+    `h_mat` is the (3,2) stain matrix, `pinv_h` its (2,3) pseudo-inverse and `max_sat`
+    the (2,) per-stain saturation the concentrations are normalized by.
+    """
+    denom = xp.clip(max_sat.reshape(-1), 1e-6, None).astype(xp.float32)
+
+    if is_cupy(patches):
+        import cupy as cp
+
+        out = cp.empty(patches.shape, dtype=cp.uint8)
+        _macenko_kernel()(
+            cp.ascontiguousarray(patches),
+            cp.ascontiguousarray(pinv_h, dtype=cp.float32),
+            cp.ascontiguousarray(h_mat, dtype=cp.float32),
+            cp.ascontiguousarray(denom),
+            np.float32(i0),
+            out,
+            size=out.size // 3,
+        )
+        return out
+
+    od = -xp.log(xp.clip(patches.astype(xp.float32), 1.0, float(i0)) / float(i0))
+    conc = xp.clip((od @ pinv_h.T) / denom, 0.0, 1.0)
+    return xp.clip(xp.exp(-(conc @ h_mat.T)) * float(i0), 0.0, 255.0).astype(xp.uint8)

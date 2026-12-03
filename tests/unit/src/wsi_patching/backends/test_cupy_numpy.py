@@ -9,7 +9,7 @@ class DummyCuPyArray:
     def __init__(self, arr):
         self._arr = np.asarray(arr)
 
-    # Mimic cupy.ndarray.get() -> numpy.ndarray
+    # Mimic gpu.ndarray.get() -> numpy.ndarray
     def get(self):
         return np.array(self._arr)
 
@@ -93,3 +93,40 @@ def test_get_xp_backend_returns_np_or_cp(monkeypatch):
     monkeypatch.setattr(mod, "_cupy_available", False, raising=True)
     with pytest.raises(ImportError):
         mod.get_xp_backend(use_gpu=True)
+
+
+# --- fetch_host / device_index / pinned_empty -----------------
+def test_fetch_host_passes_host_arrays_through():
+    a, b = np.arange(3), np.ones(2, dtype=bool)
+    out = mod.fetch_host(a, b)
+    assert out[0] is a and out[1] is b
+
+
+def test_fetch_host_copies_every_array_off_the_device(gpu):
+    counts = gpu.arange(4, dtype=gpu.int64)
+    keep = gpu.asarray([True, False, True, True])
+    host_counts, host_keep = mod.fetch_host(counts, keep)
+    assert isinstance(host_counts, np.ndarray) and isinstance(host_keep, np.ndarray)
+    np.testing.assert_array_equal(host_counts, [0, 1, 2, 3])
+    np.testing.assert_array_equal(host_keep, [True, False, True, True])
+
+
+def test_fetch_host_handles_non_contiguous_and_empty_arrays(gpu):
+    strided = gpu.arange(8, dtype=gpu.float32).reshape(4, 2)[:, 0]
+    (host, empty) = mod.fetch_host(strided, gpu.zeros(0, dtype=gpu.int32))
+    np.testing.assert_array_equal(host, [0.0, 2.0, 4.0, 6.0])
+    assert empty.shape == (0,)
+
+
+def test_device_index_selects_the_masked_rows(gpu):
+    rows = gpu.arange(12).reshape(4, 3)
+    idx = mod.device_index(np.array([False, True, False, True]))
+    np.testing.assert_array_equal(rows.take(idx, axis=0).get(), [[3, 4, 5], [9, 10, 11]])
+
+
+def test_pinned_empty_is_writable_and_shaped(gpu):
+    buf = mod.pinned_empty((2, 3), np.uint8)
+    buf[:] = 7
+    assert buf.shape == (2, 3) and buf.dtype == np.uint8
+    assert buf.flags.c_contiguous
+    np.testing.assert_array_equal(buf, np.full((2, 3), 7, np.uint8))

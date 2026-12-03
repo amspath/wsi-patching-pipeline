@@ -5,6 +5,7 @@ import pytest
 
 from wsi_patching.backends.cupy_numpy import ensure_cupy
 from wsi_patching.core.types.types import CollatedPatchBatch
+from wsi_patching.transforms import macenko_normalizer as ops
 from wsi_patching.transforms.macenko_normalizer import MacenkoNormalizer
 from wsi_patching.utils.meta_typing import PipelineContext
 
@@ -427,3 +428,36 @@ def test_beta_gate_matches_known_white_fraction(monkeypatch, H_true):
         # Otherwise compare to the requested white_fraction with a small tolerance
         # (padding to a square can shift it a bit)
         assert abs(frac_white - white_fraction) < 0.02
+
+
+# ---- macenko_apply ----
+def test_macenko_apply_is_idempotent_on_its_own_stains():
+    h_mat = np.asarray([[0.65, 0.07], [0.70, 0.99], [0.29, 0.11]], dtype=np.float32)
+    h_mat /= np.linalg.norm(h_mat, axis=0, keepdims=True)
+    pinv_h = np.linalg.pinv(h_mat)
+    patches = np.random.default_rng(4).integers(1, 256, (2, 8, 8, 3), dtype=np.uint8)
+    max_sat = np.full((2,), 1e6, dtype=np.float32)  # no saturation clipping
+    out = ops.macenko_apply(patches, h_mat, pinv_h, max_sat, 255.0, np)
+    # The concentrations are clipped to zero, so every pixel lands on the white point.
+    np.testing.assert_array_equal(out, 254)
+    assert out.dtype == np.uint8
+
+
+def test_macenko_apply_clamps_saturation_to_one():
+    h_mat = np.asarray([[1.0, 0.0], [0.0, 1.0], [0.0, 0.0]], dtype=np.float32)
+    patches = np.zeros((1, 2, 2, 3), dtype=np.uint8)  # black, so OD is maximal
+    out = ops.macenko_apply(patches, h_mat, np.linalg.pinv(h_mat), np.ones(2, np.float32), 255.0, np)
+    # Both concentrations clip at 1, which maps the first two channels to exp(-1) * 255.
+    np.testing.assert_array_equal(out[0, 0, 0], (93, 93, 255))
+
+
+def test_macenko_apply_matches_cpu(gpu):
+    rng = np.random.default_rng(8)
+    h_mat = np.asarray([[0.65, 0.07], [0.70, 0.99], [0.29, 0.11]], dtype=np.float32)
+    h_mat /= np.linalg.norm(h_mat, axis=0, keepdims=True)
+    pinv_h = np.linalg.pinv(h_mat)
+    max_sat = np.asarray([1.2, 0.9], dtype=np.float32)
+    patches = rng.integers(0, 256, (3, 16, 16, 3), dtype=np.uint8)
+    host = ops.macenko_apply(patches, h_mat, pinv_h, max_sat, 255.0, np)
+    device = ops.macenko_apply(gpu.asarray(patches), *map(gpu.asarray, (h_mat, pinv_h, max_sat)), 255.0, gpu)
+    assert np.abs(device.get().astype(int) - host.astype(int)).max() <= 1
