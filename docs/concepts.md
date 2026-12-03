@@ -141,20 +141,26 @@ model's long ones. Nothing to configure: it happens whenever `use_gpu=True`.
 
 **Each batch carries the point in that stream where its patches are complete.** Because
 producers are on their own stream, nothing a consumer does is ordered after them until
-it waits. The built-in writers wait for you, on the host, before calling `stream()` or
-`write()`. In a custom writer that runs its own GPU work you can wait on the GPU
-instead, which leaves the host free:
+it waits. Writers wait for you before calling `stream()` or `write()`. By default they
+wait on the host. A custom writer that runs its own GPU work can set `consumer_stream`
+to wait on the GPU instead, which leaves the host free:
 
 ```python
 class Embed(StreamWriterBase):
+    def __init__(self, model):
+        super().__init__()
+        self.model = model
+        self.consumer_stream = torch.cuda.current_stream()  # no host sync
+
     def stream(self, batch: CollatedPatchBatch):
-        batch.wait_ready(torch.cuda.current_stream())  # no host sync
         yield self.model(torch.as_tensor(batch.patches).permute(0, 3, 1, 2).float())
 ```
 
-`wait_ready()` takes a CuPy stream, anything following the CUDA stream protocol (a
-`torch.cuda.Stream`), or a raw stream pointer; with no argument it blocks the calling
-thread instead. It is a no-op on CPU pipelines, where `batch.ready_event` is `None`.
+Work you queue on any other stream must wait on `consumer_stream` itself.
+`consumer_stream` and `batch.wait_ready(stream)` take a CuPy stream, anything following
+the CUDA stream protocol (a `torch.cuda.Stream`), or a raw stream pointer; with no stream
+the calling thread blocks instead. It is a no-op on CPU pipelines, where
+`batch.ready_event` is `None`.
 
 A stage *inside* the pipeline needs none of this. Stages run in the producer thread, and
 torch is pointed at the producer's stream for the duration, so a model used as a filter
