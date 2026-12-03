@@ -25,6 +25,10 @@ class StreamWriterBase(ContextAware, metaclass=WriterMeta):
     Multi-process usage: writer.start_writer(queue) will block and consume messages from producers.
     """
 
+    consumer_stream: Any = None
+    """Stream each batch is ordered before, so the host never waits on it. None blocks the host instead.
+    Anything `CollatedPatchBatch.wait_ready` takes."""
+
     def __init__(self) -> None:
         self._is_open = False
 
@@ -82,10 +86,9 @@ class StreamWriterBase(ContextAware, metaclass=WriterMeta):
                 else:
                     self.log.debug("Received batch of size %d", len(msg))
                     # The producer ran on its own CUDA stream; nothing here is ordered
-                    # after it until we wait. Override `stream` and call
-                    # `batch.wait_ready(<your stream>)` to wait on the GPU instead.
+                    # after it until we wait. Set `consumer_stream` to wait on the GPU.
                     if isinstance(msg, CollatedPatchBatch):
-                        msg.wait_ready()
+                        msg.wait_ready(self.consumer_stream)
                     for item in self.stream(msg):
                         yield item
 

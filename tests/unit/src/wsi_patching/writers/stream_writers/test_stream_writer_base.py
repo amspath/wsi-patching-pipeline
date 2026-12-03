@@ -2,8 +2,10 @@ from queue import Queue
 from threading import Event
 from typing import Any, Iterable
 
+import numpy as np
 import pytest
 
+from wsi_patching.core.types.types import CollatedPatchBatch
 from wsi_patching.core.types.util_types import EndOfQueue, EndOfStream, SlideFailed
 from wsi_patching.writers.stream_writers.stream_writer_base import StreamWriterBase
 
@@ -148,3 +150,25 @@ def test_default_on_slide_failed_is_noop():
 
     out = _drain(_PassThroughWriter().start_writer(q, verbosity_level="INFO", poll_s=0.05))
     assert out == ["Y:a"]
+
+
+def _numpy_batch():
+    return CollatedPatchBatch("w", np.zeros((1, 2)), np.zeros((1, 2, 2, 3), np.uint8), use_gpu=False, wsi_dims=(8, 8))
+
+
+@pytest.mark.parametrize("consumer", [None, object()])
+def test_waits_on_consumer_stream(monkeypatch, consumer):
+    seen = []
+    monkeypatch.setattr(CollatedPatchBatch, "wait_ready", lambda self, s=None: seen.append(s))
+
+    class _Writer(StreamWriterBase):
+        consumer_stream = consumer
+
+        def stream(self, batch: CollatedPatchBatch):
+            yield len(batch)
+
+    q = Queue()
+    for msg in (_numpy_batch(), EndOfQueue()):
+        q.put(msg)
+    assert _drain(_Writer().start_writer(q, verbosity_level="INFO", poll_s=0.05)) == [1]
+    assert seen == [consumer]

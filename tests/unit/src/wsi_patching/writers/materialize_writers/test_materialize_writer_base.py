@@ -2,6 +2,10 @@ from queue import Queue
 from threading import Event
 from typing import Any
 
+import numpy as np
+import pytest
+
+from wsi_patching.core.types.types import CollatedPatchBatch
 from wsi_patching.core.types.util_types import EndOfQueue, EndOfStream
 from wsi_patching.writers.materialize_writers.materialize_writer_base import MaterializeWriterBase
 
@@ -159,3 +163,17 @@ def test_close_exception_is_logged_not_raised(monkeypatch, caplog):
     # close was attempted (flag set by super().close()), and exception logged
     assert w.closed
     assert any("Writer.close() raised during shutdown." in rec.message for rec in caplog.records)
+
+
+@pytest.mark.parametrize("stream", [None, object()])
+def test_waits_on_consumer_stream(monkeypatch, stream):
+    seen = []
+    monkeypatch.setattr(CollatedPatchBatch, "wait_ready", lambda self, s=None: seen.append(s))
+    w = _ProbeWriter()
+    w.consumer_stream = stream
+    batch = CollatedPatchBatch("w", np.zeros((1, 2)), np.zeros((1, 2, 2, 3), np.uint8), use_gpu=False, wsi_dims=(8, 8))
+    q = Queue()
+    for msg in (batch, EndOfQueue()):
+        q.put(msg)
+    _drain_start(w, q, verbosity_level="INFO", poll_s=0.05)
+    assert w.written == [batch] and seen == [stream]
