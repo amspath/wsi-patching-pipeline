@@ -46,8 +46,6 @@ def _is_compatible(prod_out: Any, cons_in: Any) -> bool:
 
 def _tname(t: Any) -> str:
     if isinstance(t, str):
-        # A forward reference the stage's module could not resolve. Printing it bare
-        # reads as a class name, which makes a mismatch against the real class baffling.
         return f"'{t}' (unresolved annotation)"
     try:
         return t.__name__

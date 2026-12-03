@@ -44,27 +44,19 @@ def _infer_types_from_annotations(func, in_key=None, out_key=None, default_in=ob
 def _resolved_annotations(func) -> Dict[str, Any]:
     """`func.__annotations__` with forward references evaluated where they can be.
 
-    Under `from __future__ import annotations` every annotation arrives as a string, and
-    a string never matches the class it names when the pipeline checks stage types. An
-    annotation that cannot be resolved -- one naming a class defined further down its
-    module, or local to a function -- keeps its raw value, so defining the class still
-    works and only its type check is left to report the problem.
+    One unresolvable annotation fails `get_type_hints` for the whole signature, so the
+    fallback resolves each on its own and leaves the ones it cannot at their raw value.
     """
-    raw = getattr(func, "__annotations__", None) or {}
     try:
         return get_type_hints(func, include_extras=True)
     except Exception:
-        # One unresolvable annotation anywhere in the signature fails the whole call,
-        # so fall back to resolving each on its own.
         namespace = getattr(func, "__globals__", {})
-        return {key: _evaluate(value, namespace) for key, value in raw.items()}
+        return {k: _evaluate(v, namespace) for k, v in (getattr(func, "__annotations__", None) or {}).items()}
 
 
 def _evaluate(annotation: Any, namespace: Dict[str, Any]) -> Any:
-    if not isinstance(annotation, str):
-        return annotation
     try:
-        return eval(annotation, namespace)
+        return eval(annotation, namespace) if isinstance(annotation, str) else annotation
     except Exception:
         return annotation
 
