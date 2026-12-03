@@ -2,7 +2,7 @@ from typing import Any, Iterator, Literal, Tuple
 
 import numpy as np
 
-from wsi_patching.backends.cupy_numpy import ensure_numpy
+from wsi_patching.backends.cupy_numpy import fetch_host
 from wsi_patching.core.types.types import CollatedPatchBatch
 from wsi_patching.writers.stream_writers.stream_writer_base import StreamWriterBase
 
@@ -23,8 +23,8 @@ class NumpyStreamWriter(StreamWriterBase):
         # coords -> np.int64
         coords_np = np.asarray(batch.coords, dtype=np.int64)
 
-        # patches -> np.float (from numpy or cupy)
-        images_np = ensure_numpy(batch.patches)
+        # patches -> np.float (from numpy or cupy); the cast replaces the staged copy
+        (images_np,) = fetch_host(batch.patches, copy=False)
         images_np = np.asarray(images_np, dtype=self.dtype)
 
         # store as requested layout (assume input is BHWC)

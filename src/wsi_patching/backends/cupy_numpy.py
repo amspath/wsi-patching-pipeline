@@ -54,13 +54,17 @@ def pinned_empty(shape, dtype) -> np.ndarray:
     return np.frombuffer(cp.cuda.alloc_pinned_memory(n * np.dtype(dtype).itemsize), dtype, n).reshape(shape)
 
 
-def fetch_host(*arrays: Union[np.ndarray, "cp.ndarray"]) -> Tuple[np.ndarray, ...]:
+def fetch_host(*arrays: Union[np.ndarray, "cp.ndarray"], copy: bool = True) -> Tuple[np.ndarray, ...]:
     """Copy device arrays to the host under a single stream synchronization.
 
     Every separate `.get()` waits for the device on its own, and each of those waits
     queues behind whatever else is running on the GPU. Batching a stage's copies into
     one wait is what keeps a GPU filter cheap next to a busy model. Arrays already on
     the host are returned unchanged.
+
+    The copies land in page-locked memory, which is a limited resource, so by default
+    the results are copied out of it before returning. Pass `copy=False` for an array
+    whose contents are consumed and dropped right away, to skip that second copy.
     """
     if not any(is_cupy(a) for a in arrays):
         return arrays
@@ -75,7 +79,7 @@ def fetch_host(*arrays: Union[np.ndarray, "cp.ndarray"]) -> Tuple[np.ndarray, ..
         src.get(out=host, blocking=False)
         staged.append((src, host))
     cp.cuda.get_current_stream().synchronize()
-    return tuple(host if src is None else host.copy() for src, host in staged)
+    return tuple(host if src is None or not copy else host.copy() for src, host in staged)
 
 
 def device_index(mask: np.ndarray) -> "cp.ndarray":

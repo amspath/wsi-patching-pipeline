@@ -184,6 +184,16 @@ batch.filter_on_mask(keep)
 ```
 
 `filter_on_mask` takes a host mask and returns immediately when it keeps everything, so
-a filter that drops nothing costs nothing. Keep per-pixel work in a single pass as well:
-`wsi_patching.backends.pixel_ops` holds the fused kernels the built-in filters use for
-grayscale conversion, per-patch histograms and the pen-artifact LUT lookup.
+a filter that drops nothing costs nothing.
+
+Keep per-pixel work in a single pass as well. Written as array expressions, a per-pixel
+formula allocates and re-reads a whole batch-sized temporary per step, which moves an
+order of magnitude more memory than the patches themselves and leaves that much more work
+to contend with. `wsi_patching.backends.pixel_ops` holds the fused kernels the built-in
+stages use: grayscale conversion, per-patch histograms, the pen-artifact LUT lookup,
+per-patch mean and standard deviation, the sRGB/Lab round trip and the Macenko
+projection. Reach for those before writing array expressions over patches.
+
+A stage that hands patches to host code needs the same discipline in reverse. `PNGEncoder`
+fetches the whole batch once and encodes from the host copy; fetching per patch instead
+would wait on the device once per patch, from every worker thread.
