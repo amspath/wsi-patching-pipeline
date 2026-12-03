@@ -47,6 +47,8 @@ def _is_compatible(prod_out: Any, cons_in: Any) -> bool:
 
 
 def _tname(t: Any) -> str:
+    if isinstance(t, str):
+        return f"'{t}' (unresolved annotation)"
     try:
         return t.__name__
     except Exception:

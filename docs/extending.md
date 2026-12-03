@@ -173,3 +173,5 @@ WebDatasetWriter → input_type  = EncodedCollatedPatchBatch
 ```
 
 Set `input_type = object` or `output_type = object` on your custom component to opt out of the check for that boundary.
+
+Unset, they are read off the annotations on `__call__` (for a stage) or `write`/`stream` (for a writer), and forward references are resolved against the module the component is defined in. So `from __future__ import annotations` is fine. A name that module cannot reach stays unresolved, and the preflight says so instead of reporting a mismatch between a class and its own name.

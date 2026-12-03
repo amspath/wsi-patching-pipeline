@@ -1,5 +1,5 @@
 import collections.abc as cabc
-from typing import Any, Iterable, Union, get_args, get_origin
+from typing import Any, Dict, Iterable, Union, get_args, get_origin, get_type_hints
 
 
 class StageMeta(type):
@@ -33,12 +33,32 @@ class WriterMeta(type):
 def _infer_types_from_annotations(func, in_key=None, out_key=None, default_in=object, default_out=object):
     in_t, out_t = default_in, default_out
     if func and hasattr(func, "__annotations__"):
-        ann = func.__annotations__
+        ann = _resolved_annotations(func)
         if in_key:
             in_t = _iter_payload(ann.get(in_key)) or in_t
         if out_key:
             out_t = _iter_payload(ann.get(out_key)) or out_t
     return in_t, out_t
+
+
+def _resolved_annotations(func) -> Dict[str, Any]:
+    """`func.__annotations__` with forward references evaluated where they can be.
+
+    One unresolvable annotation fails `get_type_hints` for the whole signature, so the
+    fallback resolves each on its own and leaves the ones it cannot at their raw value.
+    """
+    try:
+        return get_type_hints(func, include_extras=True)
+    except Exception:
+        namespace = getattr(func, "__globals__", {})
+        return {k: _evaluate(v, namespace) for k, v in (getattr(func, "__annotations__", None) or {}).items()}
+
+
+def _evaluate(annotation: Any, namespace: Dict[str, Any]) -> Any:
+    try:
+        return eval(annotation, namespace) if isinstance(annotation, str) else annotation
+    except Exception:
+        return annotation
 
 
 class PipelineContext(dict):
