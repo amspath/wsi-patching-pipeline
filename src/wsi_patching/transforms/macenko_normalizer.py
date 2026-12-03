@@ -1,7 +1,9 @@
+from functools import lru_cache
 from typing import Any, Iterable, Optional, Tuple
 
-from wsi_patching.backends.cupy_numpy import get_xp_backend
-from wsi_patching.backends.pixel_ops import macenko_apply
+import numpy as np
+
+from wsi_patching.backends.cupy_numpy import get_xp_backend, is_cupy
 from wsi_patching.core.pipeline import Stage
 from wsi_patching.core.types.types import CollatedPatchBatch
 
@@ -155,3 +157,58 @@ def _to_OD(flat_rgb_u8, I0: int, xp):
     rgb = flat_rgb_u8.astype(xp.float32, copy=False)
     rgb = xp.clip(rgb, 1.0, float(I0))
     return -xp.log(rgb / float(I0))
+
+
+@lru_cache(maxsize=1)
+def _macenko_kernel():
+    import cupy as cp
+
+    return cp.ElementwiseKernel(
+        "raw uint8 rgb, raw float32 pinv_h, raw float32 h_mat, raw float32 denom, float32 i0",
+        "raw uint8 out",
+        """
+        float od[3];
+        for (int c = 0; c < 3; ++c) {
+            float v = (float)rgb[i * 3 + c];
+            od[c] = -logf(fminf(fmaxf(v, 1.0f), i0) / i0);
+        }
+        float conc[2];
+        for (int k = 0; k < 2; ++k) {
+            float v = (pinv_h[k * 3] * od[0] + pinv_h[k * 3 + 1] * od[1] + pinv_h[k * 3 + 2] * od[2]) / denom[k];
+            conc[k] = v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
+        }
+        for (int c = 0; c < 3; ++c) {
+            float v = expf(-(h_mat[c * 2] * conc[0] + h_mat[c * 2 + 1] * conc[1])) * i0;
+            out[i * 3 + c] = (unsigned char)(v < 0.0f ? 0.0f : (v > 255.0f ? 255.0f : v));
+        }
+        """,
+        "wsi_macenko_apply",
+    )
+
+
+def macenko_apply(patches, h_mat, pinv_h, max_sat, i0: float, xp):
+    """Project (B,H,W,3) uint8 patches onto the fitted stain matrix and back to uint8.
+
+    `h_mat` is the (3,2) stain matrix, `pinv_h` its (2,3) pseudo-inverse and `max_sat`
+    the (2,) per-stain saturation the concentrations are normalized by.
+    """
+    denom = xp.clip(max_sat.reshape(-1), 1e-6, None).astype(xp.float32)
+
+    if is_cupy(patches):
+        import cupy as cp
+
+        out = cp.empty(patches.shape, dtype=cp.uint8)
+        _macenko_kernel()(
+            cp.ascontiguousarray(patches),
+            cp.ascontiguousarray(pinv_h, dtype=cp.float32),
+            cp.ascontiguousarray(h_mat, dtype=cp.float32),
+            cp.ascontiguousarray(denom),
+            np.float32(i0),
+            out,
+            size=out.size // 3,
+        )
+        return out
+
+    od = -xp.log(xp.clip(patches.astype(xp.float32), 1.0, float(i0)) / float(i0))
+    conc = xp.clip((od @ pinv_h.T) / denom, 0.0, 1.0)
+    return xp.clip(xp.exp(-(conc @ h_mat.T)) * float(i0), 0.0, 255.0).astype(xp.uint8)

@@ -6,20 +6,6 @@ import pytest
 from wsi_patching.core.types.types import CollatedPatchBatch
 
 
-def _gpu():
-    """The CuPy module, or None when there is no usable device."""
-    try:
-        import cupy
-
-        cupy.zeros(1).sum()
-        return cupy
-    except Exception:
-        return None
-
-
-requires_gpu = pytest.mark.skipif(_gpu() is None, reason="needs CuPy and a CUDA device")
-
-
 def make_batch(n=4, xp=np, use_gpu=False):
     patches = xp.arange(n * 2 * 2 * 3, dtype=xp.uint8).reshape(n, 2, 2, 3)
     batch = CollatedPatchBatch(
@@ -62,42 +48,36 @@ def test_wait_ready_is_a_no_op_without_an_event():
     batch.wait_ready(stream=object())  # never consulted
 
 
-@requires_gpu
-def test_filter_on_mask_selects_device_rows():
-    cupy = _gpu()
-    batch = make_batch(xp=cupy, use_gpu=True)
+def test_filter_on_mask_selects_device_rows(gpu):
+    batch = make_batch(xp=gpu, use_gpu=True)
     batch.filter_on_mask(np.array([False, True, True, False]))
     np.testing.assert_array_equal(batch.patches.get()[:, 0, 0, 0], [12, 24])
 
 
-@requires_gpu
-def test_wait_ready_waits_on_the_producer_stream():
-    cupy = _gpu()
-    stream = cupy.cuda.Stream(non_blocking=True)
+def test_wait_ready_waits_on_the_producer_stream(gpu):
+    stream = gpu.cuda.Stream(non_blocking=True)
     with stream:
-        batch = make_batch(xp=cupy, use_gpu=True)
+        batch = make_batch(xp=gpu, use_gpu=True)
         batch.patches = batch.patches + 1
         batch.ready_event = stream.record()
 
     batch.wait_ready()  # host-side: the work has landed by the time this returns
     np.testing.assert_array_equal(batch.patches.get()[:, 0, 0, 0], [1, 13, 25, 37])
 
-    batch.wait_ready(cupy.cuda.get_current_stream())  # GPU-side ordering
+    batch.wait_ready(gpu.cuda.get_current_stream())  # GPU-side ordering
     with warnings.catch_warnings():  # the raw-pointer path still goes through ExternalStream
         warnings.simplefilter("ignore", DeprecationWarning)
-        batch.wait_ready(cupy.cuda.get_current_stream().ptr)
+        batch.wait_ready(gpu.cuda.get_current_stream().ptr)
 
 
-@requires_gpu
-def test_wait_ready_accepts_a_torch_stream():
-    cupy = _gpu()
+def test_wait_ready_accepts_a_torch_stream(gpu):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():
         pytest.skip("torch has no CUDA device")
 
-    stream = cupy.cuda.Stream(non_blocking=True)
+    stream = gpu.cuda.Stream(non_blocking=True)
     with stream:
-        batch = make_batch(xp=cupy, use_gpu=True)
+        batch = make_batch(xp=gpu, use_gpu=True)
         batch.ready_event = stream.record()
 
     batch.wait_ready(torch.cuda.current_stream())

@@ -3,6 +3,7 @@ import pytest
 
 from wsi_patching.backends.cupy_numpy import get_xp_backend
 from wsi_patching.core.types.types import CollatedPatchBatch
+from wsi_patching.filtering import pen_artifact_filter as ops
 from wsi_patching.filtering.pen_artifact_filter import PenArtifactFilter
 from wsi_patching.utils.meta_typing import PipelineContext
 
@@ -159,3 +160,49 @@ def test_pen_fraction_threshold_controls_filtering(xp):
     f_loose.validate()
     out_loose = list(f_loose([collated2]))[0]
     assert out_loose.patches.shape[0] == 2
+
+
+def _rgb(values):
+    """(B,H,W,3) uint8 batch; `values` gives one (r,g,b) per patch."""
+    return np.stack([np.full((4, 5, 3), v, dtype=np.uint8) for v in values])
+
+
+def _one_mode_lut(threshold: int):
+    """A single mode that passes only pixels whose red channel is below `threshold`."""
+    lut = np.zeros((1, 3, 256), dtype=np.uint32)
+    lut[0, 0, :threshold] = 1
+    return lut, np.array([1], dtype=np.uint32)
+
+
+def test_pen_pixel_count_counts_failing_pixels():
+    lut, full = _one_mode_lut(100)
+    patches = _rgb([(50, 0, 0), (200, 0, 0)])
+    counts = ops.pen_pixel_count(patches, lut, full, 0.0, np)
+    np.testing.assert_array_equal(counts, [0, 20])
+
+
+def test_pen_pixel_count_darkness_guard_keeps_dark_pixels():
+    lut, full = _one_mode_lut(100)
+    patches = _rgb([(200, 0, 0)])
+    assert ops.pen_pixel_count(patches, lut, full, 0.0, np)[0] == 20
+    # R+G+B == 200 is below the guard, so the same patch now counts as pen-free
+    assert ops.pen_pixel_count(patches, lut, full, 201.0, np)[0] == 0
+
+
+def test_pen_pixel_count_matches_cpu(gpu):
+    from wsi_patching.filtering.pen_artifact_filter import PenArtifactFilter
+    from wsi_patching.utils.meta_typing import PipelineContext
+
+    rng = np.random.default_rng(2)
+    patches = rng.integers(0, 256, (4, 32, 32, 3), dtype=np.uint8)
+
+    host_filter = PenArtifactFilter()
+    host_filter.attach_context(PipelineContext({"use_gpu": False}))
+    host_filter.validate()
+    host = ops.pen_pixel_count(patches, host_filter._lut, host_filter._full_masks, 15.0, np)
+
+    gpu_filter = PenArtifactFilter()
+    gpu_filter.attach_context(PipelineContext({"use_gpu": True}))
+    gpu_filter.validate()
+    device = ops.pen_pixel_count(gpu.asarray(patches), gpu_filter._lut, gpu_filter._full_masks, 15.0, gpu)
+    np.testing.assert_array_equal(device.get(), host)

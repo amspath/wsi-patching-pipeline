@@ -1,9 +1,10 @@
+from functools import lru_cache
 from typing import Iterable
 
 import numpy as np
 
-from wsi_patching.backends.cupy_numpy import ensure_array_matches_use_gpu, fetch_host, get_xp_backend
-from wsi_patching.backends.pixel_ops import bin_counts, patch_minmax, rgb_to_gray
+from wsi_patching.backends.cupy_numpy import ensure_array_matches_use_gpu, fetch_host, get_xp_backend, is_cupy
+from wsi_patching.backends.pixel_ops import patch_minmax, rgb_to_gray
 from wsi_patching.core.pipeline import Stage
 from wsi_patching.core.types.types import CollatedPatchBatch
 from wsi_patching.utils.audit import Knob
@@ -194,3 +195,74 @@ class OtsuFilter(Stage):
 
         # For constant images, use the (degenerate) gray value
         return xp.where(is_constant, g_min, thresholds)
+
+
+# Per-patch histograms live in shared memory; past that the generic path takes over.
+_MAX_SHARED_BINS = 8192
+
+
+@lru_cache(maxsize=2)
+def _bin_counts_kernel(precision: str):
+    import cupy as cp
+
+    scalar = "float" if precision == "float32" else "double"
+
+    # One block per patch, counts accumulated in shared memory. The elementwise form
+    # needs a key array as large as the patches themselves, which dwarfs the counts.
+    return cp.RawKernel(
+        f"""
+        extern "C" __global__ void wsi_bin_counts(
+            const {scalar}* gray, const {scalar}* g_min, const {scalar}* span,
+            const long long n_pixels, const int n_bins, int* counts
+        ) {{
+            extern __shared__ int local[];
+            for (int i = threadIdx.x; i < n_bins; i += blockDim.x) local[i] = 0;
+            __syncthreads();
+
+            const {scalar}* patch = gray + (long long)blockIdx.x * n_pixels;
+            const {scalar} lo = g_min[blockIdx.x], width = span[blockIdx.x];
+            for (long long i = threadIdx.x; i < n_pixels; i += blockDim.x) {{
+                {scalar} t = (patch[i] - lo) / width;
+                t = t < 0 ? 0 : (t > 1 ? 1 : t);
+                int b = (int)floor((double)(t * n_bins - ({scalar})1e-7));
+                b = b < 0 ? 0 : (b > n_bins - 1 ? n_bins - 1 : b);
+                atomicAdd(&local[b], 1);
+            }}
+            __syncthreads();
+
+            for (int i = threadIdx.x; i < n_bins; i += blockDim.x)
+                atomicAdd(&counts[blockIdx.x * n_bins + i], local[i]);
+        }}
+        """,
+        "wsi_bin_counts",
+    )
+
+
+def bin_counts(gray, g_min, span, n_bins: int, xp):
+    """Per-patch histogram of `gray` rescaled by `(x - g_min) / span` onto `n_bins`.
+
+    `gray` is (B,H,W) float; `g_min` and `span` are (B,) of its dtype. Values outside
+    [0,1] after rescaling fall in the first or last bin. Returns (B, n_bins) counts.
+    """
+    b = gray.shape[0]
+    n_pixels = gray.size // b if b else 0
+
+    if is_cupy(gray) and n_bins <= _MAX_SHARED_BINS:
+        import cupy as cp
+
+        # The kernel indexes raw pointers, so it needs contiguity and gray's own dtype.
+        gray = cp.ascontiguousarray(gray)
+        g_min = cp.ascontiguousarray(g_min, dtype=gray.dtype)
+        span = cp.ascontiguousarray(span, dtype=gray.dtype)
+        counts = cp.zeros((b, n_bins), dtype=cp.int32)
+        if b:
+            _bin_counts_kernel(str(gray.dtype))(
+                (b,), (256,), (gray, g_min, span, np.int64(n_pixels), np.int32(n_bins), counts), shared_mem=n_bins * 4
+            )
+        return counts
+
+    normed = xp.clip((gray - g_min[:, None, None]) / span[:, None, None], 0.0, 1.0)
+    idx = xp.clip(xp.floor(normed * n_bins - 1e-7).astype(xp.int32), 0, n_bins - 1)
+    offsets = (n_bins * xp.arange(b, dtype=xp.int64))[:, None]
+    keys = (idx.reshape(b, n_pixels).astype(xp.int64, copy=False) + offsets).ravel()
+    return xp.bincount(keys, minlength=b * n_bins).reshape(b, n_bins)

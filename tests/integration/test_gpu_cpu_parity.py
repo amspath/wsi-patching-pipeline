@@ -13,19 +13,7 @@ from wsi_patching import LowContrastBackgroundFilter, OtsuFilter, PatchExtractor
 from wsi_patching.core.types.types import CollatedPatchBatch
 from wsi_patching.writers.stream_writers.stream_writer_base import StreamWriterBase
 
-
-def _gpu():
-    """The CuPy module, or None when there is no usable device."""
-    try:
-        import cupy
-
-        cupy.zeros(1).sum()
-        return cupy
-    except Exception:
-        return None
-
-
-pytestmark = pytest.mark.skipif(_gpu() is None, reason="needs CuPy and a CUDA device")
+pytestmark = pytest.mark.usefixtures("gpu")
 
 
 @pytest.fixture(scope="module")

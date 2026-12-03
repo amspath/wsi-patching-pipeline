@@ -1,24 +1,10 @@
 import io
 
 import numpy as np
-import pytest
 from PIL import Image
 
 from wsi_patching.core.types.types import CollatedPatchBatch
 from wsi_patching.encoders.pngencoder import PNGEncoder
-
-
-def _gpu():
-    try:
-        import cupy
-
-        cupy.zeros(1).sum()
-        return cupy
-    except Exception:
-        return None
-
-
-requires_gpu = pytest.mark.skipif(_gpu() is None, reason="needs CuPy and a CUDA device")
 
 
 def _batch(patches, use_gpu: bool) -> CollatedPatchBatch:
@@ -42,10 +28,8 @@ def test_encodes_every_patch_losslessly():
     np.testing.assert_array_equal(_decode(out.encoded_patches), patches)
 
 
-@requires_gpu
-def test_a_device_batch_encodes_to_the_same_bytes():
-    cupy = _gpu()
+def test_a_device_batch_encodes_to_the_same_bytes(gpu):
     patches = np.random.default_rng(1).integers(0, 256, (5, 8, 8, 3), dtype=np.uint8)
     (host,) = list(PNGEncoder()(iter([_batch(patches, False)])))
-    (device,) = list(PNGEncoder()(iter([_batch(cupy.asarray(patches), True)])))
+    (device,) = list(PNGEncoder()(iter([_batch(gpu.asarray(patches), True)])))
     assert device.encoded_patches == host.encoded_patches

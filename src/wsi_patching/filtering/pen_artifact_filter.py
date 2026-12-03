@@ -1,7 +1,9 @@
+from functools import lru_cache
 from typing import Iterable, Sequence, Tuple
 
-from wsi_patching.backends.cupy_numpy import fetch_host, get_xp_backend, validate_xp_backend
-from wsi_patching.backends.pixel_ops import pen_pixel_count
+import numpy as np
+
+from wsi_patching.backends.cupy_numpy import fetch_host, get_xp_backend, is_cupy, validate_xp_backend
 from wsi_patching.core.pipeline import Stage
 from wsi_patching.core.types.types import CollatedPatchBatch
 from wsi_patching.utils.audit import Knob
@@ -199,3 +201,46 @@ class PenArtifactFilter(Stage):
                 raise ValueError(mode)
 
         return (lutR, lutG, lutB), full_mask
+
+
+@lru_cache(maxsize=1)
+def _pen_kernel():
+    import cupy as cp
+
+    return cp.ElementwiseKernel(
+        "uint8 r, uint8 g, uint8 b, raw uint32 lut, raw uint32 full, int32 n_modes, float32 dark_sum",
+        "bool pen",
+        """
+        bool keep = true;
+        for (int m = 0; m < n_modes; ++m) {
+            int o = m * 768;
+            keep &= (lut[o + r] | lut[o + 256 + g] | lut[o + 512 + b]) == full[m];
+        }
+        pen = !(keep || (float)(r + g + b) < dark_sum);
+        """,
+        "wsi_pen_mask",
+    )
+
+
+def pen_pixel_count(patches, lut, full_masks, dark_sum: float, xp):
+    """Per-patch count of pen pixels in (B,H,W,C) uint8 `patches`.
+
+    A pixel is pen unless it passes every mode -- its three channel bitsets OR to that
+    mode's `full_masks` entry -- or is dark enough that `R+G+B < dark_sum`. `lut` is
+    (n_modes, 3, 256) uint32 bitset LUTs, `full_masks` is (n_modes,) uint32.
+    """
+    r, g, b = patches[..., 0], patches[..., 1], patches[..., 2]
+
+    if is_cupy(patches):
+        import cupy as cp
+
+        lut = cp.ascontiguousarray(lut)  # the kernel walks it as one flat table
+        pen = _pen_kernel()(r, g, b, lut, full_masks, np.int32(lut.shape[0]), np.float32(dark_sum))
+    else:
+        keep = xp.ones(r.shape, dtype=bool)
+        for mode, full in zip(lut, full_masks):
+            keep &= (mode[0][r] | mode[1][g] | mode[2][b]) == full
+        dark = (r.astype(xp.uint16) + g.astype(xp.uint16) + b.astype(xp.uint16)).astype(xp.float32)
+        pen = xp.logical_not(keep | (dark < xp.float32(dark_sum)))
+
+    return pen.reshape(pen.shape[0], -1).sum(axis=1)

@@ -189,10 +189,12 @@ a filter that drops nothing costs nothing.
 Keep per-pixel work in a single pass as well. Written as array expressions, a per-pixel
 formula allocates and re-reads a whole batch-sized temporary per step, which moves an
 order of magnitude more memory than the patches themselves and leaves that much more work
-to contend with. `wsi_patching.backends.pixel_ops` holds the fused kernels the built-in
-stages use: grayscale conversion, per-patch histograms, the pen-artifact LUT lookup,
-per-patch mean and standard deviation, the sRGB/Lab round trip and the Macenko
-projection. Reach for those before writing array expressions over patches.
+to contend with. Every built-in stage that touches pixels does it in one fused kernel
+instead, each next to the stage that uses it: the per-patch histogram in `OtsuFilter`, the
+LUT lookup in `PenArtifactFilter`, the sRGB/Lab round trip in `ReinhardNormalizer`, the
+stain projection in `MacenkoNormalizer`. `wsi_patching.backends.pixel_ops` holds the two
+that more than one stage shares, grayscale conversion and per-patch min/max. Read any of
+them for the pattern before writing array expressions over patches.
 
 A stage that hands patches to host code needs the same discipline in reverse. `PNGEncoder`
 fetches the whole batch once and encodes from the host copy; fetching per patch instead
