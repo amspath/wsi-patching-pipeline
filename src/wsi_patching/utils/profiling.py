@@ -1,16 +1,20 @@
 import logging
 import threading
-from typing import Any, Dict, Optional, Union
+from typing import Any, Callable, Dict, Optional, Union
 
 logger = logging.getLogger(__name__)
 
 
 class Profiler:
-    """Per-process profiler, but only used for isolated timings (manual calls)."""
+    """Per-slide profiler. The pipeline times every stage; stages may add their own rows.
 
-    def __init__(self, enabled: bool, slide_id: str):
+    `sync`, when set, is called after each timed pull so GPU work is waited for.
+    """
+
+    def __init__(self, enabled: bool, slide_id: str, sync: Optional[Callable[[], None]] = None):
         self.enabled = bool(enabled)
         self.slide_id = slide_id
+        self.sync = sync
         self._stats: Dict[str, Dict[str, Union[float, int]]] = {}
 
     def _ensure(self, stage_name: str):
