@@ -9,7 +9,7 @@ A pragmatic pipeline for streaming whole-slide image (WSI) patches with region p
 - Per-slide producers (theading) feeding a bounded queue.
 - Single writer process for continuous writing in the sink (i.e. to a webdataset, or numpy arrays).
 - Batched GPU steps, on a per-producer CUDA stream so patching keeps its throughput next to a model on the same device.
-- Built-in isolated stage profiling per slide + aggregated stats.
+- Per-stage profiling of every stage, per slide + aggregated stats.
 - Auditing + interactive visualization of what each stage keeps vs. drops (great for tuning).
 
 
@@ -160,6 +160,7 @@ class CustomWriter(MaterializeWriterBase):
 ```
 
 #### Profiling runtime of a custom component:
+Every stage, custom ones included, is timed for you with `profile=True`. To time a part of a stage, add your own row:
 ```python
 import time
 
@@ -178,22 +179,28 @@ class CustomStage(Stage/WriterBase):
             # Stop the clock
             dt = time.perf_counter() - t0
             if output:
-                prof.add_time("CustomStage", dt, yielded=True)
+                prof.add_time("CustomStage.heavy_op", dt, yielded=True)
                 yield output
             else:
-                prof.add_time("CustomStage", dt, yielded=False)
+                prof.add_time("CustomStage.heavy_op", dt, yielded=False)
 ```
-This will count per slide per iteration breakdown of how fast this stage is, in the form of:
+The profile then shows each stage, and your own rows, per slide:
 ```
 === Pipeline Profile (isolated timings only) ===
-Stage                                Yields         Wall (s)   Avg (ms/yield)
-PNGEncoder.isolated                    640            1.440s          2.412ms
+Stage                              Yields     Wall (s)   Avg (ms/yield)
+PatchExtractor                         10        3.215          321.500
+PNGEncoder                             10        1.540          154.000
+WSIGrid                                 2        0.004            2.000
 
 --- Per slide breakdown ---
-[RBIO-GC072-HE-02]
-  PNGEncoder.isolated          yields=  320    wall=  0.762s    avg=  2.382ms
-[RBIO-GC072-HE-01]
-  PNGEncoder.isolated          yields=  320    wall=  0.778s    avg=  2.432ms
+[slide_a]
+  PatchExtractor               yields=     5 wall=   1.604s avg= 320.800ms
+  PNGEncoder                   yields=     5 wall=   0.762s avg= 152.400ms
+  WSIGrid                      yields=     1 wall=   0.002s avg=   2.000ms
+[slide_b]
+  PatchExtractor               yields=     5 wall=   1.611s avg= 322.200ms
+  PNGEncoder                   yields=     5 wall=   0.778s avg= 155.600ms
+  WSIGrid                      yields=     1 wall=   0.002s avg=   2.000ms
 ```
 
 ## 5) Development install

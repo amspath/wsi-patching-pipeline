@@ -115,15 +115,23 @@ Output:
 
 ```
 === Pipeline Profile (isolated timings only) ===
-Stage                                Yields         Wall (s)   Avg (ms/yield)
-PNGEncoder.isolated                    640            1.440s          2.412ms
+Stage                              Yields     Wall (s)   Avg (ms/yield)
+PatchExtractor                         10        3.215          321.500
+PNGEncoder                             10        1.540          154.000
+WSIGrid                                 2        0.004            2.000
 
 --- Per slide breakdown ---
 [slide_a]
-  PNGEncoder.isolated          yields=  320    wall=  0.762s    avg=  2.382ms
+  PatchExtractor               yields=     5 wall=   1.604s avg= 320.800ms
+  PNGEncoder                   yields=     5 wall=   0.762s avg= 152.400ms
+  WSIGrid                      yields=     1 wall=   0.002s avg=   2.000ms
+[slide_b]
+  PatchExtractor               yields=     5 wall=   1.611s avg= 322.200ms
+  PNGEncoder                   yields=     5 wall=   0.778s avg= 155.600ms
+  WSIGrid                      yields=     1 wall=   0.002s avg=   2.000ms
 ```
 
-Only stages that explicitly call `self.get_current_profiler()` and `prof.add_time(...)` appear in the profile. The built-in stages do this for you. See [Extending — Profiling](extending.md#profiling-your-component) for how to add it to custom stages.
+The pipeline times every stage on its own: each stage's time excludes the stages it pulls from. A stage yields once per output item, so for batch stages `Yields` counts batches. On a GPU run the profiler waits for the producer's CUDA stream after each pull, so GPU work counts against the stage that launched it. That wait slows the run, so profile separately from timed runs. See [Extending — Profiling](extending.md#profiling-your-component) to time a part of a custom stage.
 
 ---
 

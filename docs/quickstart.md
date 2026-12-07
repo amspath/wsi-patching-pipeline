@@ -85,12 +85,18 @@ p.print_profile()
 
 ```
 === Pipeline Profile (isolated timings only) ===
-Stage                                Yields         Wall (s)   Avg (ms/yield)
-PNGEncoder.isolated                    640            1.440s          2.412ms
+Stage                              Yields     Wall (s)   Avg (ms/yield)
+PatchExtractor                         10        3.215          321.500
+PNGEncoder                             10        1.540          154.000
+WSIGrid                                 2        0.004            2.000
 
 --- Per slide breakdown ---
 [slide_a]
-  PNGEncoder.isolated          yields=  320    wall=  0.762s    avg=  2.382ms
+  PatchExtractor               yields=     5 wall=   1.604s avg= 320.800ms
+  PNGEncoder                   yields=     5 wall=   0.762s avg= 152.400ms
+  WSIGrid                      yields=     1 wall=   0.002s avg=   2.000ms
 [slide_b]
-  PNGEncoder.isolated          yields=  320    wall=  0.778s    avg=  2.432ms
+  PatchExtractor               yields=     5 wall=   1.611s avg= 322.200ms
+  PNGEncoder                   yields=     5 wall=   0.778s avg= 155.600ms
+  WSIGrid                      yields=     1 wall=   0.002s avg=   2.000ms
 ```

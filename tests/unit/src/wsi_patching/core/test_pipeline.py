@@ -1,8 +1,10 @@
+import time
 from typing import Any, Iterable, List, Union
 
 import pytest
 
 from wsi_patching.core.pipeline import Pipeline, Stage
+from wsi_patching.utils.profiling import Profiler, get_current_profiler, set_current_profiler
 from wsi_patching.writers.materialize_writers.materialize_writer_base import MaterializeWriterBase
 
 
@@ -121,3 +123,53 @@ def test_failed_slides_attribute_is_list():
     """failed_slides should be a list."""
     p = Pipeline([SourceStage([1])])
     assert isinstance(p.failed_slides, list)
+
+
+class Sleepy(Stage):
+    """Sleeps `dt` per item and keeps every `keep`-th one."""
+
+    def __init__(self, dt: float, keep: int = 1):
+        self.dt = dt
+        self.keep = keep
+        self.input_type = self.output_type = object
+
+    def __call__(self, it: Iterable[Any]) -> Iterable[Any]:
+        for i, x in enumerate(it):
+            time.sleep(self.dt)
+            if i % self.keep == 0:
+                yield x
+
+
+@pytest.fixture
+def profiler():
+    prof = Profiler(enabled=True, slide_id="s")
+    set_current_profiler(prof)
+    yield prof
+    set_current_profiler(None)
+
+
+def test_profile_times_each_stage_on_its_own(profiler):
+    """Each stage gets its own time, not the time of the stages it pulls from."""
+    out = list(Pipeline([SourceStage(list(range(4))), Sleepy(0.02), Sleepy(0.01, keep=2)])(iter(())))
+
+    assert out == [0, 2]
+    stages = profiler.serialize()["stages"]
+    assert {k: v["yields"] for k, v in stages.items()} == {"SourceStage": 4, "Sleepy": 4 + 2}
+    assert stages["SourceStage"]["wall_time_sec"] < 0.01
+    assert 0.12 <= stages["Sleepy"]["wall_time_sec"] < 0.2
+
+
+def test_profile_syncs_after_each_pull(profiler):
+    calls = []
+    profiler.sync = lambda: calls.append(1)
+    list(Pipeline([SourceStage([1, 2]), PassThrough()])(iter(())))
+    assert len(calls) == 2 * 3
+
+
+def test_profile_off_leaves_stream_untouched():
+    set_current_profiler(Profiler(enabled=False, slide_id="s"))
+    try:
+        assert list(Pipeline([SourceStage([1, 2])])(iter(()))) == [1, 2]
+        assert get_current_profiler().serialize()["stages"] == {}
+    finally:
+        set_current_profiler(None)

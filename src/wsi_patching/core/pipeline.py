@@ -2,6 +2,7 @@ import copy
 import logging
 import sys
 import threading
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -168,10 +169,14 @@ class Pipeline(Stage):
 
     def __call__(self, it: Iterable[Any]) -> Iterable[Any]:
         stream: Iterable[Any] = it
+        prof = get_current_profiler()
+        upstream = [0.0]
         for idx, s in enumerate(self.stages):
             stream = self._wrap_runtime_asserts(s, stream) if self._runtime_type_asserts else s(stream)
             if self._audit:
                 stream = self._wrap_audit(stream, type(s).__name__, idx, is_last=idx == len(self.stages) - 1)
+            if prof is not None and prof.enabled:
+                stream, upstream = self._wrap_profile(stream, type(s).__name__, prof, upstream)
         return stream
 
     def then(self, nxt: Stage) -> "Pipeline":
@@ -220,6 +225,35 @@ class Pipeline(Stage):
                 yield item
 
         return gen()
+
+    @staticmethod
+    def _wrap_profile(
+        it: Iterable[Any], stage_name: str, prof: Profiler, upstream: List[float]
+    ) -> Tuple[Iterator[Any], List[float]]:
+        """Time a stage's own work: each pull on its output, minus what its input took.
+
+        `upstream` holds the input's total pull time, and the returned list holds this
+        stage's, for the next stage to subtract. With `prof.sync` set, each pull waits for
+        the GPU, so queued kernels count against the stage that launched them.
+        """
+        spent = [0.0]
+        done = object()
+
+        def gen() -> Iterator[Any]:
+            src = iter(it)
+            while True:
+                t0, u0 = time.perf_counter(), upstream[0]
+                item = next(src, done)
+                if prof.sync is not None:
+                    prof.sync()
+                dt = time.perf_counter() - t0
+                spent[0] += dt
+                prof.add_time(stage_name, dt - (upstream[0] - u0), yielded=item is not done)
+                if item is done:
+                    return
+                yield item
+
+        return gen(), spent
 
     def _wrap_audit(self, it: Iterable[Any], stage_name: str, idx: int, is_last: bool = False) -> Iterable[Any]:
         """Observe a stage's output patch coords for drop attribution.
@@ -787,6 +821,8 @@ def _producer_worker(
         pipe._audit = audit
 
         with _producer_stream(bool(context and context.get("use_gpu"))) as stream:
+            if stream is not None:
+                profiler.sync = stream.synchronize
             # sources ignore input
             for out in pipe(iter(())):
                 if stop_event is not None and stop_event.is_set():
