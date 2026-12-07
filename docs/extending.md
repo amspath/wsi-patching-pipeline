@@ -127,7 +127,9 @@ class CsvWriter(MaterializeWriterBase):
 
 ## Profiling your component
 
-To appear in the pipeline's profile output, instrument your `__call__` method with the built-in profiler:
+With `profile=True`, the pipeline times every stage for you, custom stages included. Each stage's row holds its own time, not the time of the stages it pulls from. You do not need to add anything to show up in the profile.
+
+To time a part of a stage, add your own row with the built-in profiler:
 
 ```python
 import time
@@ -139,24 +141,19 @@ class MyStage(Stage):
     output_type = CollatedPatchBatch
 
     def __call__(self, it: Iterable[CollatedPatchBatch]) -> Iterable[CollatedPatchBatch]:
-        prof = self.get_current_profiler()  # None when profile=False
+        prof = self.get_current_profiler()  # None outside a producer
         for batch in it:
             t0 = time.perf_counter()
-
             result = self._process(batch)
-
-            dt = time.perf_counter() - t0
+            if prof:
+                prof.add_time("MyStage.process", time.perf_counter() - t0, yielded=result is not None)
             if result is not None:
-                prof.add_time("MyStage", dt, yielded=True)
                 yield result
-            else:
-                prof.add_time("MyStage", dt, yielded=False)
 ```
 
-- `yielded=True` — this timing window produced output (the `yield` branch).
-- `yielded=False` — this timing window filtered the item (no `yield`).
-- The profiler is per-slide and per-thread; the pipeline aggregates results automatically.
-- When `profile=False`, `get_current_profiler()` returns `None` — guard with `if prof:` if you call methods on it conditionally, or just pass it directly to `add_time` (it no-ops when disabled).
+- `yielded=True` means this timing window produced output. `yielded=False` means it filtered the item.
+- The profiler is per slide and per thread. The pipeline aggregates the results.
+- When `profile=False`, `add_time` does nothing. `get_current_profiler()` returns `None` when the stage runs outside a producer, so guard with `if prof:`.
 
 ---
 
