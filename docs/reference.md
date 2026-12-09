@@ -147,17 +147,21 @@ from wsi_patching import PenArtifactFilter
 | `diff_thresh` | `float` | `5.0` | Minimum colour channel difference to classify a pixel as pen |
 | `max_pen_fraction` | `float` | `0.01` | Maximum fraction of pen pixels before a patch is discarded |
 
-### `CellVitTissueClassifierFilter`
+### `TissueSegmentationFilter`
 
-Uses a MobileNetV3 model (from CellViT) to classify patches as tissue or background. **Requires the `[gpu]` extra.**
+Segments tissue once per slide on a thumbnail, then drops patches the mask does not cover. The model is a U-Net++ with a MobileNetV2 encoder, trained on kidney WSI thumbnails from eight centres ([Tissue-Segmentation](https://github.com/FerdinandToorn/Tissue-Segmentation), Apache 2.0). It never reads patch pixels, so its cost per slide is one thumbnail read and one forward pass. Adds a `segmenter_tissue_fraction` column. **Requires the `[gpu]` extra** (runs on CPU too).
 
 ```python
-from wsi_patching import CellVitTissueClassifierFilter
+from wsi_patching.filtering import TissueSegmentationFilter
 ```
 
-| Parameter | Type | Description |
-|---|---|---|
-| `model_file_path` | `str \| Path` | Path to the `.pth` model weights file |
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `min_tissue_fraction` | `float` | `0.5` | Minimum fraction of a patch the mask must cover to keep it |
+| `thumbnail_min_side` | `int` | `1024` | Read the thumbnail from the coarsest level whose longest side is at least this |
+| `model_file_path` | `str` | bundled `tissue_seg_v5.pt` | Checkpoint path inside the `wsi_patching` package |
+
+The model sees the whole slide squeezed to 256 x 256, as in training. One mask pixel therefore spans `slide_side / 256` pixels, so the mask is coarse next to small patches. Pair it with `OtsuFilter` when you need patch-level precision at tissue edges.
 
 ---
 

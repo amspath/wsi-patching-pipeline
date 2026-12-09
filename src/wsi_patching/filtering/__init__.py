@@ -4,14 +4,14 @@ from .pen_artifact_filter import PenArtifactFilter
 from .remove_edge_tiles import RemoveEdgeTiles
 
 try:
-    from .cellvit_tissue_classifier_filter import CellVitTissueClassifierFilter
+    from .tissue_segmentation_filter import TissueSegmentationFilter
 except ImportError:
     pass
 
 __all__ = [
-    "CellVitTissueClassifierFilter",
     "LowContrastBackgroundFilter",
     "OtsuFilter",
     "PenArtifactFilter",
     "RemoveEdgeTiles",
+    "TissueSegmentationFilter",
 ]
