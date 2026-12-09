@@ -5,8 +5,7 @@ background-only slide). Stages downstream of it must not crash on that, and
 should not pass the empty batch on.
 """
 
-from typing import Any, Callable, Dict, cast
-from unittest.mock import patch
+from typing import Any, Callable, Dict
 
 import numpy as np
 import pytest
@@ -74,16 +73,11 @@ def test_empty_batch_does_not_stop_later_batches(name):
     assert len(out) == 1 and len(out[0].patches) == 1
 
 
-def test_cellvit_skips_empty_batch():
-    torch = pytest.importorskip("torch")
-    from wsi_patching.filtering.cellvit_tissue_classifier_filter import CellVitTissueClassifierFilter
+def test_tissue_segmentation_skips_empty_batch():
+    pytest.importorskip("segmentation_models_pytorch")
+    from wsi_patching.filtering import TissueSegmentationFilter
 
-    with patch(
-        "wsi_patching.filtering.cellvit_tissue_classifier_filter.get_torch_device",
-        new=lambda use_gpu: torch.device("cpu"),
-    ):
-        stage = CellVitTissueClassifierFilter("dummy_path.pt")
-        stage.attach_context(PipelineContext(dict(CTX)))
-        stage.validate()
-        cast(Any, stage)._lazy_load = lambda: None
-        assert list(stage(iter([_batch(0)]))) == []
+    stage = TissueSegmentationFilter().for_slide("unused.svs")
+    stage.attach_context(PipelineContext(dict(CTX)))
+    stage.validate()
+    assert list(stage(iter([_batch(0)]))) == []

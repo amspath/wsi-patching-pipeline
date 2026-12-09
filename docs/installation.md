@@ -14,12 +14,12 @@ pip install wsi-patching
 pip install wsi-patching[gpu]
 ```
 
-The `[gpu]` extra adds `torch`, `torchvision`, and `cupy-cuda12x` (Linux only). The following components require it:
+The `[gpu]` extra adds `torch`, `torchvision`, `segmentation-models-pytorch`, and `cupy-cuda12x` (Linux only). The following components require it:
 
 | Component | Reason |
 |---|---|
 | `PenArtifactFilter` | Batched pen-colour detection runs on CUDA |
-| `CellVitTissueClassifierFilter` | MobileNetV3 classifier runs on GPU |
+| `TissueSegmentationFilter` | U-Net++ tissue segmentation model |
 | `MacenkoNormalizer` | Stain normalisation uses CuPy for speed |
 | `TorchStreamWriter` | Output type is `torch.Tensor` |
 

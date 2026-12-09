@@ -87,6 +87,13 @@ def read_region(path: str, x: int, y: int, w: int, h: int, level: int) -> np.nda
     return np.asarray(region.numpy())
 
 
+def read_thumbnail(path: str, min_side: int) -> np.ndarray:
+    """Whole slide at the coarsest level whose longest side is at least `min_side` (level 0 if none is)."""
+    dims = [(int(w), int(h)) for w, h in _get_cached_slide(path).level_dimensions]
+    level = max((i for i, d in enumerate(dims) if max(d) >= min_side), default=0)
+    return read_region(path, 0, 0, *dims[level], level)
+
+
 def get_dimensions_for_level(path: str, level: int) -> Tuple[int, int]:
     """
     Returns:

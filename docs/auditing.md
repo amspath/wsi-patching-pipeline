@@ -96,7 +96,7 @@ Between the two you can answer both tuning questions without ever re-running:
 *what threshold?* (slider) and *do I even need this filter?* (checkbox).
 
 !!! note
-    Unchecking a filter that has **no slider** (e.g. `CellVitTissueClassifierFilter`)
+    Unchecking a filter that has **no slider** (e.g. a custom filter without `AUDIT_KNOBS`)
     turns its patches **grey — "unknown"**, not green. Those patches were dropped in
     Python before the later stages ever measured them, so there is no honest way to
     say what the rest of the pipeline would have done with them. Re-run without that

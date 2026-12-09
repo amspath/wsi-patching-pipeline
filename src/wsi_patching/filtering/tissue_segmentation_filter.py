@@ -1,0 +1,157 @@
+import threading
+from functools import lru_cache
+from importlib.resources import as_file, files
+from importlib.util import find_spec
+from typing import Iterable, Optional
+
+import numpy as np
+from PIL import Image
+
+if find_spec("torch") is None or find_spec("segmentation_models_pytorch") is None:
+    raise ImportError(
+        "TissueSegmentationFilter requires torch and segmentation-models-pytorch. "
+        "Install them with: pip install wsi-patching[gpu]"
+    )
+
+import torch
+
+from wsi_patching.backends.fastslide import read_thumbnail
+from wsi_patching.backends.torch_device import get_torch_device
+from wsi_patching.core.pipeline import Stage
+from wsi_patching.core.types.types import CollatedPatchBatch
+from wsi_patching.utils.audit import Knob
+
+DEFAULT_MODEL = "assets/models/tissue_seg_v5.pt"
+
+
+_load_lock = threading.Lock()
+
+
+def load_model(model_file_path: str, device: str):
+    """Build the U-Net++ described by the checkpoint's config. Returns (model, config); shared across slides."""
+    with _load_lock:
+        return _load_model(model_file_path, device)
+
+
+@lru_cache(maxsize=4)
+def _load_model(model_file_path: str, device: str):
+    import segmentation_models_pytorch as smp
+
+    with as_file(files("wsi_patching").joinpath(model_file_path)) as path:
+        ckpt = torch.load(path, map_location=device, weights_only=True)
+    cfg = ckpt["config"]
+    model = smp.UnetPlusPlus(
+        encoder_name=cfg["encoder_name"], encoder_weights=None, in_channels=cfg["in_channels"], classes=cfg["classes"]
+    )
+    model.load_state_dict(ckpt["model_state_dict"], strict=True)
+    return model.to(device).eval(), cfg
+
+
+class TissueSegmentationFilter(Stage):
+    """
+    Drop patches that a slide-level tissue segmentation marks as background.
+
+    Once per slide, a thumbnail of the whole slide is squeezed to the model's input
+    (256 x 256, as in training) and segmented by a U-Net++ / MobileNetV2 trained on
+    kidney WSI thumbnails from eight centres (https://github.com/FerdinandToorn/Tissue-Segmentation).
+    Each patch then gets the exact fraction of its area covered by the mask, so the
+    stage never touches patch pixels.
+    """
+
+    # `segmenter_tissue_fraction` does not depend on `min_tissue_fraction` -- see `Knob`.
+    AUDIT_KNOBS = (Knob("min_tissue_fraction", "segmenter_tissue_fraction", ">=", permissive=0.0),)
+
+    def __init__(
+        self, *, min_tissue_fraction: float = 0.5, thumbnail_min_side: int = 1024, model_file_path: str = DEFAULT_MODEL
+    ):
+        """
+        Parameters
+        ----------
+        min_tissue_fraction : float in [0,1], default 0.5
+            Minimum fraction of a patch the mask must cover to keep it.
+
+        thumbnail_min_side : int, default 1024
+            The thumbnail is read from the coarsest pyramid level whose longest side
+            is at least this many pixels, then resized to the model input.
+
+        model_file_path : str
+            Checkpoint path inside the `wsi_patching` package.
+        """
+        if not (0.0 <= min_tissue_fraction <= 1.0):
+            raise ValueError("min_tissue_fraction must be in [0, 1]")
+        self.min_tissue_fraction = float(min_tissue_fraction)
+        self.thumbnail_min_side = int(thumbnail_min_side)
+        self.model_file_path = model_file_path
+        self._slide_path: Optional[str] = None
+        self._mask_sat: Optional[np.ndarray] = None
+
+    def for_slide(self, slide_path: str) -> "TissueSegmentationFilter":
+        stage = TissueSegmentationFilter(
+            min_tissue_fraction=self.min_tissue_fraction,
+            thumbnail_min_side=self.thumbnail_min_side,
+            model_file_path=self.model_file_path,
+        )
+        stage._slide_path = slide_path
+        return stage
+
+    def validate(self):
+        self.ctx.require_key("use_gpu")
+        self.ctx.require_key("tile_size")
+        get_torch_device(self.ctx["use_gpu"])
+
+    def __call__(self, it: Iterable[CollatedPatchBatch]) -> Iterable[CollatedPatchBatch]:
+        for batch in it:
+            if len(batch) == 0:
+                continue
+            if self._mask_sat is None:
+                assert self._slide_path is not None, "TissueSegmentationFilter runs per slide; use it in a Pipeline"
+                thumbnail = read_thumbnail(self._slide_path, self.thumbnail_min_side)
+                self._mask_sat = summed_area_table(self.segment(thumbnail))
+
+            fraction = box_fractions(self._mask_sat, batch.coords, int(self.ctx["tile_size"]), batch.wsi_dims)
+            batch.add_meta_column("segmenter_tissue_fraction", np.round(fraction, 3))
+            batch.filter_on_mask(fraction >= self.min_tissue_fraction)
+
+            self.log.info(f"Yielding: wsi={batch.wsi_id} kept={len(batch)}")
+            if len(batch):
+                yield batch
+
+    def segment(self, thumbnail: np.ndarray) -> np.ndarray:
+        """(H,W,3) uint8 thumbnail -> (S,S) bool tissue mask covering the whole slide."""
+        device = str(get_torch_device(self.ctx["use_gpu"]))
+        model, cfg = load_model(self.model_file_path, device)
+        size = (cfg["input_size"],) * 2
+        img = np.asarray(Image.fromarray(thumbnail[..., :3]).resize(size, Image.Resampling.BILINEAR), dtype=np.float32)
+        x = (img / 255.0 - np.float32(cfg["normalize_mean"])) / np.float32(cfg["normalize_std"])
+        with torch.inference_mode():
+            logits = model(torch.from_numpy(x.transpose(2, 0, 1)[None]).to(device))
+        return (logits[0, 0] > 0).cpu().numpy()
+
+
+def summed_area_table(mask: np.ndarray) -> np.ndarray:
+    sat = np.zeros((mask.shape[0] + 1, mask.shape[1] + 1))
+    sat[1:, 1:] = mask.cumsum(0).cumsum(1)
+    return sat
+
+
+def box_fractions(sat: np.ndarray, coords: np.ndarray, tile: int, dims) -> np.ndarray:
+    """Fraction of each (x, y, tile, tile) box covered by the mask behind `sat`, the mask spanning `dims` = (W, H).
+
+    The integral of a piecewise-constant mask is bilinear inside each cell, so sampling
+    the summed-area table bilinearly gives exact areas for boxes at any sub-pixel offset.
+    """
+    h, w = sat.shape[0] - 1, sat.shape[1] - 1
+    sx, sy = w / dims[0], h / dims[1]
+    x0, y0 = coords[:, 0] * sx, coords[:, 1] * sy
+    x1, y1 = x0 + tile * sx, y0 + tile * sy
+
+    def at(x, y):
+        x, y = np.clip(x, 0, w), np.clip(y, 0, h)
+        i, j = np.minimum(x.astype(np.int64), w - 1), np.minimum(y.astype(np.int64), h - 1)
+        fx, fy = x - i, y - j
+        top = sat[j, i] * (1 - fx) + sat[j, i + 1] * fx
+        bottom = sat[j + 1, i] * (1 - fx) + sat[j + 1, i + 1] * fx
+        return top * (1 - fy) + bottom * fy
+
+    area = at(x1, y1) - at(x0, y1) - at(x1, y0) + at(x0, y0)
+    return np.clip(area / ((x1 - x0) * (y1 - y0)), 0.0, 1.0)

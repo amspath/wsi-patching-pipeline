@@ -36,7 +36,9 @@ jobs:
           pip install -e .[dev]
 
       - name: Install CPU torch for GPU-optional tests
-        run: pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+        run: |
+          pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          pip install segmentation-models-pytorch
 
       - name: Run tests
         run: pytest tests/integration

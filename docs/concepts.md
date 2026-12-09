@@ -172,7 +172,7 @@ the calling thread blocks instead. It is a no-op on CPU pipelines, where
 
 A stage *inside* the pipeline needs none of this. Stages run in the producer thread, and
 torch is pointed at the producer's stream for the duration, so a model used as a filter
-(`CellVitTissueClassifierFilter`, say) is ordered against the patching automatically and
+(`TissueSegmentationFilter`, say) is ordered against the patching automatically and
 inherits its priority.
 
 !!! tip "Measuring it"
