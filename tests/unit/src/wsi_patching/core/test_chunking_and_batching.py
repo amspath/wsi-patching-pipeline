@@ -560,3 +560,28 @@ def test_patchextractor_end_to_end_whole_slide():
     total_patches = sum(b.patches.shape[0] for b in batches)
     # Expect full coverage: 4x4 = 16 patches
     assert total_patches == 16
+
+
+def test_readwindowchunker_slices_tile_meta_per_window():
+    tiles = [(0, 0), (48, 0), (16, 16)]
+    plan = TilePlan("S", "/s", (128, 64), 0, 0, (0, 0, 64, 32), tiles, tile_meta={"m": np.array([0.0, 1.0, 2.0])})
+    r = ReadWindowChunker(max_window_size=32)
+    r.attach_context(PipelineContext({"tile_size": 16, "stride": 16}))
+    r.validate()
+
+    for task in r(iter([plan])):
+        assert task.tile_meta["m"].tolist() == [float(tiles.index(t)) for t in task.tiles]
+
+
+@patch("wsi_patching.core.chunking_and_batching.get_xp_backend", new=lambda use_gpu: np)
+@patch("wsi_patching.core.chunking_and_batching.read_region", new=fake_read_region)
+def test_region_read_and_batch_adds_tile_meta_columns_per_tile():
+    tiles = [(0, 0), (16, 0), (56, 0), (0, 16), (16, 16)]  # (56, 0) runs off the 64-wide slide and is dropped
+    task = RegionTask("S", "/s", (64, 64), 0, (0, 0, 64, 32), tiles, tile_meta={"m": np.arange(5.0)})
+    r = RegionReadAndBatch(batch_size=3, wsi_edge_policy="drop", dtype=np.uint8)
+    r.attach_context(PipelineContext({"tile_size": 16, "level": 0, "use_gpu": False}))
+    r.validate()
+
+    batches = list(r(iter([task])))
+    rows = [(tuple(c), m) for b in batches for c, m in zip(b.coords.tolist(), b.metadata.get("m"))]
+    assert rows == [((0, 0), 0.0), ((16, 0), 1.0), ((0, 16), 3.0), ((16, 16), 4.0)]

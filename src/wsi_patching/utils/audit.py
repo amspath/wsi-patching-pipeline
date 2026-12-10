@@ -83,6 +83,10 @@ class AuditRecorder:
         coords = np.concatenate(coords_list) if coords_list else np.empty((0, 2), dtype=np.int64)
         self._stages[idx] = {"name": name, "coords": coords, "wsi_dims": wsi_dims}
 
+    @property
+    def has_output(self) -> bool:
+        return bool(self._stages)
+
     def record_meta(self, coords: np.ndarray, metas: List[Dict[str, Any]]) -> None:
         """Record per-patch metadata, keyed by coord."""
         if not self.enabled:

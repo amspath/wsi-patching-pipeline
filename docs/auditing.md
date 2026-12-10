@@ -182,6 +182,25 @@ class MyFilter(Stage):
 column for **all** rows *before* `filter_on_mask`, or the dropped patches won't
 have it.
 
+A stage on the tile plan, before anything is read, works the same way with
+`TilePlan.tile_meta` and `TilePlan.filter_on_mask`. The reader turns `tile_meta`
+into metadata columns, so the metric reaches the batches:
+
+```python
+from dataclasses import replace
+
+class MyPlanFilter(Stage):
+    AUDIT_KNOBS = (Knob("min_score", "score", ">=", permissive=0.0),)
+
+    def __call__(self, it: Iterable[TilePlan]) -> Iterable[TilePlan]:
+        for plan in it:
+            scores = ...                                   # one per tile in plan.tiles
+            plan = replace(plan, tile_meta={**plan.tile_meta, "score": scores})
+            plan = plan.filter_on_mask(scores >= self.min_score)
+            if plan.tiles:
+                yield plan
+```
+
 ## Auditing a real run
 
 You don't have to dry-run. Pass `audit=True` to a normal run to get the same
@@ -223,7 +242,8 @@ for v in (0.1, 0.2, 0.3):
 !!! note
     Attribution is generic: a stage's drops are the patch coordinates present in
     its input but absent from its output. This works for every stage — current or
-    custom — with no per-stage code. Per-patch metadata is captured at the single
-    drop point (`CollatedPatchBatch.filter_on_mask`) for dropped patches and at the
+    custom, on batches or on tile plans — with no per-stage code. Per-patch metadata
+    is captured at the drop points (`CollatedPatchBatch.filter_on_mask` and
+    `TilePlan.filter_on_mask`) for dropped patches and at the
     last stage for the survivors, so any columns a filter attaches
     (`tissue_fraction`, `pen_fraction`, …) show up automatically.

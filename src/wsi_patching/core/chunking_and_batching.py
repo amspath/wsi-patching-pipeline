@@ -291,6 +291,7 @@ class ReadWindowChunker(Stage):
                         downsample=plan.downsample,
                         resample_factor=plan.resample_factor,
                         meta=plan.meta,
+                        tile_meta={k: np.asarray(v)[group_indices] for k, v in plan.tile_meta.items()},
                     )
 
 
@@ -351,11 +352,14 @@ class RegionReadAndBatch(Stage):
         shape = (self.batch_size, tile_size, tile_size, 3)
         batch_buf = pinned_empty(shape, np.uint8) if use_gpu else np.empty(shape, np.uint8)
         coords_buf = np.empty((self.batch_size, 2), dtype=np.int64)
+        tile_idx_buf = np.empty(self.batch_size, dtype=np.int64)
         upload_done = None
 
         def flush(task, n: int):
             nonlocal upload_done
             batch, upload_done = self._make_batch_from_buf(task, coords_buf[:n], batch_buf[:n], xp)
+            for k, v in task.tile_meta.items():
+                batch.add_meta_column(k, np.asarray(v)[tile_idx_buf[:n]])
             yield batch
             if upload_done is not None:
                 upload_done.synchronize()
@@ -402,7 +406,7 @@ class RegionReadAndBatch(Stage):
 
                 fill_idx = 0
 
-                for tx, ty in task.tiles:
+                for i, (tx, ty) in enumerate(task.tiles):
                     rx, ry = tx - x0, ty - y0
                     patch = region_img[ry : ry + tile_size, rx : rx + tile_size, :]
                     if patch.shape[:2] != (tile_size, tile_size):
@@ -413,6 +417,7 @@ class RegionReadAndBatch(Stage):
                     batch_buf[fill_idx] = patch
                     coords_buf[fill_idx, 0] = tx
                     coords_buf[fill_idx, 1] = ty
+                    tile_idx_buf[fill_idx] = i
                     fill_idx += 1
 
                     if fill_idx >= self.batch_size:

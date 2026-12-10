@@ -1,4 +1,4 @@
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 
 from wsi_patching.backends.cupy_numpy import device_index, is_cupy
@@ -46,6 +46,22 @@ class TilePlan:
     downsample: float = 1.0
     resample_factor: float = 1.0
     meta: Dict[str, Any] = field(default_factory=dict)
+    tile_meta: Dict[str, np.ndarray] = field(default_factory=dict)  # per-tile columns, aligned with `tiles`
+
+    def filter_on_mask(self, keep: np.ndarray) -> "TilePlan":
+        """The plan with only the tiles where `keep` is True. Dropped tiles' `tile_meta` goes to the audit."""
+        if keep.all():
+            return self
+        tiles = np.asarray(self.tiles, dtype=np.int64).reshape(-1, 2)
+        rec = get_current_audit()
+        if rec is not None:
+            cols = {k: np.asarray(v)[~keep].tolist() for k, v in self.tile_meta.items()}
+            rec.record_meta(tiles[~keep], [dict(zip(cols, row)) for row in zip(*cols.values())])
+        return replace(
+            self,
+            tiles=[tuple(t) for t in tiles[keep].tolist()],
+            tile_meta={k: np.asarray(v)[keep] for k, v in self.tile_meta.items()},
+        )
 
 
 @dataclass(frozen=True)
@@ -59,6 +75,7 @@ class RegionTask:
     downsample: float = 1.0
     resample_factor: float = 1.0
     meta: Dict[str, Any] = field(default_factory=dict)
+    tile_meta: Dict[str, np.ndarray] = field(default_factory=dict)  # per-tile columns, aligned with `tiles`
 
 
 class CollatedPatchBatch:

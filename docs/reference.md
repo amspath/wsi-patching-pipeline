@@ -182,7 +182,7 @@ p = (
 )
 ```
 
-Use `TissueSegmentationFilter` instead when you need the audit sliders or the `segmenter_tissue_fraction` column. Plan stages do not show in the audit yet.
+It adds the same `segmenter_tissue_fraction` column and audit slider as `TissueSegmentationFilter`. In a tuning `dry_run()` it keeps every tile, so the dry run reads the glass too. Use `TissueSegmentationFilter` instead when tiles are already read for another reason.
 
 ---
 

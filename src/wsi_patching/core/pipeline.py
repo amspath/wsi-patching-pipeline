@@ -13,7 +13,7 @@ from typing import Any, Callable, Iterable, Iterator, List, Optional, Tuple, Uni
 import numpy as np
 
 from wsi_patching.backends.fastslide import close_cached_slides
-from wsi_patching.core.types.types import CollatedPatchBatch, EncodedCollatedPatchBatch
+from wsi_patching.core.types.types import CollatedPatchBatch, EncodedCollatedPatchBatch, TilePlan
 from wsi_patching.core.types.util_types import EndOfQueue, EndOfStream, SlideFailed
 from wsi_patching.utils.audit import AuditRecorder, PipelineAuditAggregator, get_current_audit, set_current_audit
 from wsi_patching.utils.logging_config import LogLevel, init_logging
@@ -258,10 +258,11 @@ class Pipeline(Stage):
     def _wrap_audit(self, it: Iterable[Any], stage_name: str, idx: int, is_last: bool = False) -> Iterable[Any]:
         """Observe a stage's output patch coords for drop attribution.
 
-        Records the full set of coords a patch-batch stage emits for this slide.
-        The aggregator diffs consecutive stages to attribute drops -- so this only
-        needs the *output* of each stage, and non-patch stages (no `.coords`) are
-        simply skipped.
+        Records the full set of coords a patch-batch or tile-plan stage emits for
+        this slide. The aggregator diffs consecutive stages to attribute drops -- so
+        this only needs the *output* of each stage. Stages that emit neither are
+        skipped, except one that emits nothing at all after a recorded stage: it
+        dropped everything, so it records an empty output.
 
         At the last stage we also record the survivors' metadata: metadata
         accumulates down the chain, so those batches carry every stage's columns.
@@ -273,7 +274,12 @@ class Pipeline(Stage):
         def gen() -> Iterator[Any]:
             out_coords: List[Any] = []
             wsi_dims = None
+            emitted = False
             for item in it:
+                emitted = True
+                if isinstance(item, TilePlan):
+                    out_coords.append(np.asarray(item.tiles, dtype=np.int64).reshape(-1, 2))
+                    wsi_dims = item.dims
                 coords = getattr(item, "coords", None)
                 if coords is not None and hasattr(item, "wsi_id"):
                     out_coords.append(np.asarray(coords).copy())
@@ -281,7 +287,7 @@ class Pipeline(Stage):
                     if is_last and rec is not None and getattr(item, "metadata", None) is not None:
                         rec.record_meta(coords, item.metadata.get_all_row_wise())
                 yield item
-            if rec is not None and out_coords:
+            if rec is not None and (out_coords or (not emitted and rec.has_output)):
                 rec.record_output(idx, stage_name, out_coords, wsi_dims)
 
         return gen()

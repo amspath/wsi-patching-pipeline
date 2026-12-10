@@ -147,9 +147,11 @@ class PlanTissueFilter(Stage):
     `TissueSegmentationFilter` on the tile plan: same mask and threshold, but it drops
     tiles before they are read, so background is never decoded.
 
-    Place it between `TilePlanner` and `ReadWindowChunker`. It adds no metadata column
-    and its drops do not show in the audit; use `TissueSegmentationFilter` for those.
+    Place it between `TilePlanner` and `ReadWindowChunker`. Adds the same
+    `segmenter_tissue_fraction` column and audit knob as `TissueSegmentationFilter`.
     """
+
+    AUDIT_KNOBS = TissueSegmentationFilter.AUDIT_KNOBS
 
     def __init__(
         self,
@@ -193,10 +195,12 @@ class PlanTissueFilter(Stage):
                 mask = tissue_mask(thumbnail, self.model_file_path, device, self.fallback, self.min_coverage)
                 self._mask_sat = summed_area_table(mask)
             tiles = np.asarray(plan.tiles).reshape(-1, 2)
-            keep = box_fractions(self._mask_sat, tiles, tile, plan.dims) >= self.min_tissue_fraction
-            self.log.info(f"Yielding: wsi={plan.wsi_id} roi={plan.roi_index} kept={int(keep.sum())}/{len(keep)}")
-            if keep.any():
-                yield replace(plan, tiles=[tuple(t) for t in tiles[keep].tolist()])
+            fraction = np.round(box_fractions(self._mask_sat, tiles, tile, plan.dims), 3)
+            plan = replace(plan, tile_meta={**plan.tile_meta, "segmenter_tissue_fraction": fraction})
+            plan = plan.filter_on_mask(fraction >= self.min_tissue_fraction)
+            self.log.info(f"Yielding: wsi={plan.wsi_id} roi={plan.roi_index} kept={len(plan.tiles)}/{len(fraction)}")
+            if plan.tiles:
+                yield plan
 
 
 def tissue_mask(
