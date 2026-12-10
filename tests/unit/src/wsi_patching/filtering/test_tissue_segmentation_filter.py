@@ -157,3 +157,4 @@ def test_plan_filter_drops_tiles_and_empty_plans_and_segments_once_per_slide():
 
     assert read.call_count == segment.call_count == 1
     assert [(p.roi_index, p.tiles) for p in out] == [(0, [(0, 0), (100, 0), (150, 0)]), (2, [(0, 300)])]
+    np.testing.assert_allclose(out[0].tile_meta["segmenter_tissue_fraction"], [1.0, 1.0, 0.5])

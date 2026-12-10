@@ -8,6 +8,7 @@ pytest.importorskip("segmentation_models_pytorch")
 
 from wsi_patching.core import PatchExtractor, ReadWindowChunker, RegionReadAndBatch, TilePlanner, WSIGrid
 from wsi_patching.filtering import PlanTissueFilter, TissueSegmentationFilter
+from wsi_patching.utils import visualize_audit
 from wsi_patching.writers import NumpyStreamWriter
 
 
@@ -44,7 +45,6 @@ def _plan_filtered(slide):
         .then(PlanTissueFilter(thumbnail_min_side=512))
         .then(ReadWindowChunker())
         .then(RegionReadAndBatch())
-        .to(NumpyStreamWriter(layout="NHWC"))
     )
 
 
@@ -72,10 +72,50 @@ def test_plan_filter_keeps_what_the_batch_filter_keeps(tissue_slide):
         .then(TissueSegmentationFilter(thumbnail_min_side=512))
         .to(NumpyStreamWriter(layout="NHWC"))
     )
-    expected, got = _patches(batch.stream()), _patches(_plan_filtered(tissue_slide).stream())
+    expected = _patches(batch.stream())
+    got = _patches(_plan_filtered(tissue_slide).to(NumpyStreamWriter(layout="NHWC")).stream())
     assert expected and got.keys() == expected.keys()
     assert all(np.array_equal(got[c], expected[c]) for c in expected)
 
 
 def test_plan_filter_ends_a_slide_with_no_tissue_cleanly(glass_slide):
-    assert list(_plan_filtered(glass_slide).stream()) == []
+    assert list(_plan_filtered(glass_slide).to(NumpyStreamWriter(layout="NHWC")).stream()) == []
+
+
+def _audit(slide, tune):
+    (entry,) = _plan_filtered(slide).dry_run(tune=tune).get_audit()["by_slide"].values()
+    return entry
+
+
+def _coords(arr):
+    return {tuple(c) for c in arr.tolist()}
+
+
+def test_audit_shows_what_the_plan_filter_dropped(tissue_slide):
+    entry = _audit(tissue_slide, tune=False)
+    funnel = {row["stage"]: row for row in entry["funnel"]}
+    kept = _patches(_plan_filtered(tissue_slide).to(NumpyStreamWriter(layout="NHWC")).stream()).keys()
+    assert funnel["PlanTissueFilter"]["in"] == funnel["TilePlanner"]["out"] > len(kept)
+    assert funnel["PlanTissueFilter"]["out"] == len(kept) == len(entry["kept"])
+    assert all("segmenter_tissue_fraction" in entry["patch_meta"][c] for c in _coords(entry["dropped"][0]["coords"]))
+
+
+def test_tuning_the_plan_filter_matches_an_honest_run(tissue_slide):
+    honest, tuned = _audit(tissue_slide, tune=False), _audit(tissue_slide, tune=True)
+    assert tuned["funnel"] == honest["funnel"]
+    assert _coords(tuned["kept"]) == _coords(honest["kept"])
+    (knob,) = tuned["knobs"]
+    assert (knob["stage"], knob["column"]) == ("PlanTissueFilter", "segmenter_tissue_fraction")
+    loose = _plan_filtered(tissue_slide).dry_run().get_audit({knob["stage_idx"]: 0.0})["by_slide"]
+    assert len(next(iter(loose.values()))["kept"]) == len(tuned["candidates"])
+
+
+def test_audit_report_has_a_plan_filter_slider(tissue_slide):
+    p = _plan_filtered(tissue_slide).dry_run()
+    html = visualize_audit(p, tissue_slide)._repr_html_()
+    assert "PlanTissueFilter" in html and "segmenter_tissue_fraction" in html
+
+
+def test_audit_counts_a_slide_the_plan_filter_empties(glass_slide):
+    funnel = {row["stage"]: row for row in _audit(glass_slide, tune=False)["funnel"]}
+    assert funnel["PlanTissueFilter"]["dropped"] == funnel["TilePlanner"]["out"] > 0

@@ -111,7 +111,7 @@ You can also audit a real run with `p.materialize(audit=True)` / `p.stream(audit
   - `OtsuFilter`: Applying otsu's method and filtering on a threshold.
   - `PenArtifactFilter`: Applying histolabs blue, green and red pen filters, but using our own batched, gpu accelerated implementation.
   - `TissueSegmentationFilter`: Segments tissue once per slide on a thumbnail with a U-Net++ trained on kidney slides from eight centres, then drops patches outside the mask.
-  - `PlanTissueFilter`: The same mask, applied to the tile plan, so background tiles are never read. Prefer it over `TissueSegmentationFilter`, unless you need the audit sliders or the `segmenter_tissue_fraction` column. See the example below.
+  - `PlanTissueFilter`: The same mask, applied to the tile plan, so background tiles are never read. Prefer it over `TissueSegmentationFilter`, which reads every tile first. See the example below.
 - Transforms: For transforming your patches 
   - `Macenko Normalizer`: Applies Macenko normalizer, fitting on the first batch it encounters (watch out for the first batch being a background batch).
   - `Reinhard Normalizer`: Applies Reinhard normalizer with the reference LAB color mean and std statistics provided. Uses this configuration by default (computed for "golden" kidney AUMC scans):

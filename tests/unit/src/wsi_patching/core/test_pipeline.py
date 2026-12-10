@@ -4,6 +4,8 @@ from typing import Any, Iterable, List, Union
 import pytest
 
 from wsi_patching.core.pipeline import Pipeline, Stage
+from wsi_patching.core.types.types import TilePlan
+from wsi_patching.utils.audit import AuditRecorder, set_current_audit
 from wsi_patching.utils.profiling import Profiler, get_current_profiler, set_current_profiler
 from wsi_patching.writers.materialize_writers.materialize_writer_base import MaterializeWriterBase
 
@@ -173,3 +175,21 @@ def test_profile_off_leaves_stream_untouched():
         assert get_current_profiler().serialize()["stages"] == {}
     finally:
         set_current_profiler(None)
+
+
+def test_audit_records_tile_plans_and_stages_that_emit_nothing():
+    plan = TilePlan("w", "/w", (64, 32), 0, 0, (0, 0, 64, 32), [(0, 0), (16, 0)])
+    rec = AuditRecorder(enabled=True, slide_id="w")
+    p = Pipeline([PassThrough()])
+    set_current_audit(rec)
+    try:
+        list(p._wrap_audit(iter(["slide"]), "Source", 0))
+        list(p._wrap_audit(iter([plan]), "Planner", 1))
+        list(p._wrap_audit(iter(["task"]), "Chunker", 2))
+        list(p._wrap_audit(iter([]), "DropAll", 3))
+    finally:
+        set_current_audit(None)
+    stages = rec.snapshot()["stages"]
+    assert sorted(stages) == [1, 3]
+    assert stages[1]["coords"].tolist() == [[0, 0], [16, 0]] and stages[1]["wsi_dims"] == (64, 32)
+    assert len(stages[3]["coords"]) == 0

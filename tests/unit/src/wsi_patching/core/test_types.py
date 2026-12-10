@@ -3,7 +3,8 @@ import warnings
 import numpy as np
 import pytest
 
-from wsi_patching.core.types.types import CollatedPatchBatch
+from wsi_patching.core.types.types import CollatedPatchBatch, TilePlan
+from wsi_patching.utils.audit import AuditRecorder, set_current_audit
 
 
 def make_batch(n=4, xp=np, use_gpu=False):
@@ -82,3 +83,18 @@ def test_wait_ready_accepts_a_torch_stream(gpu):
 
     batch.wait_ready(torch.cuda.current_stream())
     assert torch.as_tensor(batch.patches)[:, 0, 0, 0].cpu().tolist() == [0, 12, 24, 36]
+
+
+def test_tile_plan_filter_on_mask_keeps_tiles_and_meta_aligned_and_audits_drops():
+    plan = TilePlan("w", "/w", (64, 64), 0, 0, (0, 0, 64, 64), [(0, 0), (16, 0), (32, 0)])
+    plan = TilePlan(**{**vars(plan), "tile_meta": {"score": np.array([0.1, 0.9, 0.5])}})
+    rec = AuditRecorder(enabled=True, slide_id="w")
+    set_current_audit(rec)
+    try:
+        out = plan.filter_on_mask(np.array([False, True, True]))
+    finally:
+        set_current_audit(None)
+    assert out.tiles == [(16, 0), (32, 0)]
+    np.testing.assert_array_equal(out.tile_meta["score"], [0.9, 0.5])
+    assert rec.snapshot()["patch_meta"] == {(0, 0): {"score": 0.1}}
+    assert plan.filter_on_mask(np.ones(3, dtype=bool)) is plan
