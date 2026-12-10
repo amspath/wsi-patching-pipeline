@@ -2,7 +2,7 @@
 from importlib.metadata import version as _version
 
 from .annotations import AddAnnotationFromGeoJSON, AddCellAnnotationFromCSV
-from .core import PatchExtractor, ReadWindowChunker, RegionReadAndBatch, TilePlanner, WSIGrid
+from .core import PatchExtractor, ReadWindowChunker, RegionReadAndBatch, SlidePreview, TilePlanner, WSIGrid
 from .encoders import PNGEncoder
 from .filtering import LowContrastBackgroundFilter, OtsuFilter, PenArtifactFilter, RemoveEdgeTiles
 
@@ -43,6 +43,7 @@ __all__ = [
     "WebDatasetWriter",
     "TorchStreamWriter",
     # Visualization / auditing
+    "SlidePreview",
     "visualize_audit",
     "visualize_selected_patches",
 ]

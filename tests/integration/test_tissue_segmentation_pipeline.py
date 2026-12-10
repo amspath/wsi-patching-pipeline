@@ -3,10 +3,11 @@ from __future__ import annotations
 import numpy as np
 import pytest
 import tifffile
+from PIL import Image
 
 pytest.importorskip("segmentation_models_pytorch")
 
-from wsi_patching.core import PatchExtractor, ReadWindowChunker, RegionReadAndBatch, TilePlanner, WSIGrid
+from wsi_patching.core import PatchExtractor, ReadWindowChunker, RegionReadAndBatch, SlidePreview, TilePlanner, WSIGrid
 from wsi_patching.filtering import PlanTissueFilter, TissueSegmentationFilter
 from wsi_patching.utils import visualize_audit
 from wsi_patching.writers import NumpyStreamWriter
@@ -119,3 +120,17 @@ def test_audit_report_has_a_plan_filter_slider(tissue_slide):
 def test_audit_counts_a_slide_the_plan_filter_empties(glass_slide):
     funnel = {row["stage"]: row for row in _audit(glass_slide, tune=False)["funnel"]}
     assert funnel["PlanTissueFilter"]["dropped"] == funnel["TilePlanner"]["out"] > 0
+
+
+def test_preview_outlines_the_tissue_mask(tissue_slide, tmp_path):
+    p = (
+        WSIGrid(slides=[tissue_slide], resolution=0, unit="level", use_gpu=False)
+        .then(TilePlanner(tile_size=96, stride=80))
+        .then(PlanTissueFilter(thumbnail_min_side=512))
+        .then(SlidePreview(str(tmp_path / "{slide_id}.png")))
+        .dry_run(num_workers=1)
+    )
+
+    assert p.get_audit()["by_slide"]["tissue"]["tissue_mask"].any()
+    img = np.asarray(Image.open(tmp_path / "tissue.png").convert("RGB"))
+    assert (img == (0, 229, 255)).all(axis=-1).any()

@@ -760,6 +760,8 @@ class Pipeline(Stage):
 
         probe = Pipeline(stages, context=self._context)
         probe._ensure_audit_agg()
+        # Stages that read the audit mid-run (SlidePreview) need the real thresholds.
+        probe.context["audit_knobs"] = knobs
 
         def _drain_sink(q: Queue, v: LogLevel, e: Optional[Event]) -> None:
             init_logging(v)
@@ -774,17 +776,20 @@ class Pipeline(Stage):
                     break
                 # EndOfStream and batches are discarded -- we only want the audit.
 
-        probe._orchestrate(
-            num_workers=num_workers,
-            writer_prefetch_factor=writer_prefetch_factor,
-            profile=False,
-            verbosity=verbosity_level,
-            gracefully_handle_producer_errors=gracefully_handle_producer_errors,
-            sink_runner=_drain_sink,
-            streaming=False,
-            audit=True,
-            require_writer=False,
-        )
+        try:
+            probe._orchestrate(
+                num_workers=num_workers,
+                writer_prefetch_factor=writer_prefetch_factor,
+                profile=False,
+                verbosity=verbosity_level,
+                gracefully_handle_producer_errors=gracefully_handle_producer_errors,
+                sink_runner=_drain_sink,
+                streaming=False,
+                audit=True,
+                require_writer=False,
+            )
+        finally:
+            probe.context.pop("audit_knobs", None)
         # Set knobs after the run: _prep_and_validate resets the aggregator.
         if probe.audit_agg is not None:
             probe.audit_agg.set_knobs(knobs, tuning=tune)
@@ -816,7 +821,8 @@ def _producer_worker(
     try:
         profiler = Profiler(enabled=profile, slide_id=slide_id)
         set_current_profiler(profiler)
-        recorder = AuditRecorder(enabled=audit, slide_id=slide_id)
+        enabled = audit or any(getattr(st, "NEEDS_AUDIT", False) for st in stage_specs)
+        recorder = AuditRecorder(enabled=enabled, slide_id=slide_id, wsi_path=slide_path)
         set_current_audit(recorder)
 
         local_stages = [st.for_slide(slide_path) for st in stage_specs]
@@ -824,7 +830,7 @@ def _producer_worker(
             for s in local_stages:
                 s.attach_context(context)
         pipe = Pipeline(local_stages, context=context)
-        pipe._audit = audit
+        pipe._audit = enabled
 
         with _producer_stream(bool(context and context.get("use_gpu"))) as stream:
             if stream is not None:

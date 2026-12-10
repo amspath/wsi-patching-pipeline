@@ -68,9 +68,12 @@ def _keep(metric: Any, op: str, value: float) -> bool:
 class AuditRecorder:
     """Per-slide, thread-local collector. One per producer thread."""
 
-    def __init__(self, enabled: bool, slide_id: str) -> None:
+    def __init__(self, enabled: bool, slide_id: str, wsi_path: str = "") -> None:
         self.enabled = bool(enabled)
         self.slide_id = slide_id
+        self.wsi_path = wsi_path
+        # (S,S) bool mask over the whole slide, set by a tissue segmentation stage.
+        self.tissue_mask: Optional[np.ndarray] = None
         # idx -> {"name": str, "coords": (N,2) np.ndarray, "wsi_dims": (W,H)}
         self._stages: Dict[int, Dict[str, Any]] = {}
         # (x, y) -> {col: value}; drops filled at filter_on_mask, survivors at the last stage.
@@ -95,7 +98,13 @@ class AuditRecorder:
             self._patch_meta[(int(x), int(y))] = meta
 
     def snapshot(self) -> Dict[str, Any]:
-        return {"slide_id": self.slide_id, "stages": self._stages, "patch_meta": self._patch_meta}
+        return {
+            "slide_id": self.slide_id,
+            "wsi_path": self.wsi_path,
+            "stages": self._stages,
+            "patch_meta": self._patch_meta,
+            "tissue_mask": self.tissue_mask,
+        }
 
 
 def _py_dropped(ordered: List[Dict[str, Any]]) -> Dict[int, set]:
@@ -204,7 +213,7 @@ class PipelineAuditAggregator:
         self._tuning = tuning
 
     def ingest_msg(self, msg: Dict[str, Any]) -> None:
-        self._by_slide[msg["slide_id"]] = {"stages": msg["stages"], "patch_meta": msg["patch_meta"]}
+        self._by_slide[msg["slide_id"]] = msg
 
     def get_audit(self, values: Optional[Dict[int, float]] = None) -> Dict[str, Any]:
         """Return {"by_slide": {slide_id: {...}}}.
@@ -225,6 +234,8 @@ class PipelineAuditAggregator:
           - knobs:       [{"stage_idx", "stage", "param", "column", "op", "init", "integer"}]
           - tuning:      whether knobs were run permissively (sliders are valid)
           - wsi_dims:    (W, H) at patched resolution
+          - wsi_path:    the slide's path
+          - tissue_mask: (S,S) bool mask over the whole slide, or None without a tissue segmenter
         """
         knobs_by_idx = {k["stage_idx"]: k for k in self._knobs}
         vals = {k["stage_idx"]: k["init"] for k in self._knobs}
@@ -250,6 +261,8 @@ class PipelineAuditAggregator:
                 "knobs": self._knobs,
                 "tuning": self._tuning,
                 "wsi_dims": wsi_dims,
+                "wsi_path": entry.get("wsi_path", ""),
+                "tissue_mask": entry.get("tissue_mask"),
             }
         return out
 

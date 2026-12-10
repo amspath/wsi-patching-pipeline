@@ -21,7 +21,7 @@ from wsi_patching.backends.fastslide import read_thumbnail
 from wsi_patching.backends.torch_device import get_torch_device
 from wsi_patching.core.pipeline import Stage
 from wsi_patching.core.types.types import CollatedPatchBatch, TilePlan
-from wsi_patching.utils.audit import Knob
+from wsi_patching.utils.audit import Knob, get_current_audit
 
 DEFAULT_MODEL = "assets/models/tissue_seg_v5.pt"
 
@@ -126,7 +126,7 @@ class TissueSegmentationFilter(Stage):
             if self._mask_sat is None:
                 assert self._slide_path is not None, "TissueSegmentationFilter runs per slide; use it in a Pipeline"
                 thumbnail = read_thumbnail(self._slide_path, self.thumbnail_min_side)
-                self._mask_sat = summed_area_table(self.segment(thumbnail))
+                self._mask_sat = summed_area_table(_record_mask(self.segment(thumbnail)))
 
             fraction = box_fractions(self._mask_sat, batch.coords, int(self.ctx["tile_size"]), batch.wsi_dims)
             batch.add_meta_column("segmenter_tissue_fraction", np.round(fraction, 3))
@@ -193,7 +193,7 @@ class PlanTissueFilter(Stage):
                 thumbnail = read_thumbnail(plan.wsi_path, self.thumbnail_min_side)
                 device = str(get_torch_device(self.ctx["use_gpu"]))
                 mask = tissue_mask(thumbnail, self.model_file_path, device, self.fallback, self.min_coverage)
-                self._mask_sat = summed_area_table(mask)
+                self._mask_sat = summed_area_table(_record_mask(mask))
             tiles = np.asarray(plan.tiles).reshape(-1, 2)
             fraction = np.round(box_fractions(self._mask_sat, tiles, tile, plan.dims), 3)
             plan = replace(plan, tile_meta={**plan.tile_meta, "segmenter_tissue_fraction": fraction})
@@ -201,6 +201,12 @@ class PlanTissueFilter(Stage):
             self.log.info(f"Yielding: wsi={plan.wsi_id} roi={plan.roi_index} kept={len(plan.tiles)}/{len(fraction)}")
             if plan.tiles:
                 yield plan
+
+
+def _record_mask(mask: np.ndarray) -> np.ndarray:
+    if (rec := get_current_audit()) is not None and rec.enabled:
+        rec.tissue_mask = mask
+    return mask
 
 
 def tissue_mask(

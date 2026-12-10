@@ -93,6 +93,11 @@ RemoveEdgeTiles                        85         42         43    50.6%
 
 You can also audit a real run with `p.materialize(audit=True)` / `p.stream(audit=True)`. See the [auditing docs](docs/auditing.md).
 
+To keep a record of what was patched, add `SlidePreview` after your last filter. Each slide gets a PNG with the kept tiles, the tiles each stage dropped and the tissue mask. Use `"out/{slide_id}/preview.png"` for a folder per slide:
+```python
+p = p.then(SlidePreview("previews/{slide_id}.png")).to(writer)
+```
+
 ## 3) Check out the currently available components:
 #### Core components
 - `WSIGrid`: Your starter block
@@ -119,6 +124,7 @@ You can also audit a real run with `p.materialize(audit=True)` / `p.stream(audit
         lab_reference_mean = [68.94, 29.76, -18.97]
         lab_reference_std = [11.52, 13.42, 8.59]
     ``` 
+- `SlidePreview`: Writes a PNG per slide of the kept and dropped tiles and the tissue mask. See the auditing section above.
 - Encoders: For encoding your patches into the right format
   - `PNGEncoder` Transforming your patches into PNGs. Particularly useful for the WebDatasetWriter.
 

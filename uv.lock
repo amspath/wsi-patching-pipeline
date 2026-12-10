@@ -2254,7 +2254,7 @@ requires-dist = [
     { name = "numpy", specifier = ">=1.24" },
     { name = "opencv-python-headless", specifier = ">=4.8" },
     { name = "orjson", specifier = ">=3.8" },
-    { name = "pillow", specifier = ">=9.0" },
+    { name = "pillow", specifier = ">=10.1" },
     { name = "pytest", marker = "extra == 'dev'" },
     { name = "pytest-benchmark", marker = "extra == 'dev'" },
     { name = "rtree", specifier = ">=1.0" },

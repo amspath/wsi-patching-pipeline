@@ -1,7 +1,11 @@
+from pathlib import Path
 
-from wsi_patching import OtsuFilter, PatchExtractor, RemoveEdgeTiles, WSIGrid, visualize_audit
+import numpy as np
+from PIL import Image
+
+from wsi_patching import OtsuFilter, PatchExtractor, RemoveEdgeTiles, SlidePreview, WSIGrid, visualize_audit
 from wsi_patching.encoders import PNGEncoder
-from wsi_patching.writers import WebDatasetWriter
+from wsi_patching.writers import NumpyStreamWriter, WebDatasetWriter
 
 
 def _pipe(path):
@@ -138,3 +142,35 @@ def test_no_audit_by_default(synthetic_slide, tmp_path):
     p = _pipe(path).then(PNGEncoder()).to(WebDatasetWriter(outdir=out, shard_size=100))
     p.materialize()
     assert p.get_audit() == {"by_slide": {}}
+
+
+def test_stream_writes_a_preview_per_slide(synthetic_slide, tmp_path):
+    path, wsi_id = synthetic_slide
+    preview = SlidePreview(str(tmp_path / "{slide_id}" / "preview.png"))
+    p = _pipe(path).then(preview).to(NumpyStreamWriter(layout="NHWC"))
+    for _ in p.stream(num_workers=1):
+        pass
+
+    img = np.asarray(Image.open(tmp_path / wsi_id / "preview.png").convert("RGB")).astype(int)
+    assert img.shape[0] == 512 and img.shape[1] > 512
+    kept, dropped = img[200, 200], img[50, 50]
+    assert kept[1] > dropped[1] and dropped[2] > kept[2]
+    assert p.get_audit() == {"by_slide": {}}
+
+
+def test_preview_path_can_be_a_function_of_the_slide(synthetic_slide, tmp_path):
+    path, wsi_id = synthetic_slide
+    _pipe(path).then(SlidePreview(lambda wsi: tmp_path / f"{Path(wsi).name}.png")).dry_run(num_workers=1)
+    assert (tmp_path / f"{Path(path).name}.png").exists()
+
+
+def test_tuning_dry_run_preview_matches_the_real_run(synthetic_slide, tmp_path):
+    path, wsi_id = synthetic_slide
+    p = _pipe(path).then(SlidePreview(str(tmp_path / "run" / "{slide_id}.png"))).to(NumpyStreamWriter(layout="NHWC"))
+    for _ in p.stream(num_workers=1):
+        pass
+    dry = _pipe(path).then(SlidePreview(str(tmp_path / "dry" / "{slide_id}.png"))).dry_run(num_workers=1)
+
+    assert "audit_knobs" not in dry.context
+    run, dry = (np.asarray(Image.open(tmp_path / d / f"{wsi_id}.png")) for d in ("run", "dry"))
+    np.testing.assert_array_equal(run, dry)
