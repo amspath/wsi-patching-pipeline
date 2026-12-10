@@ -201,6 +201,37 @@ class MyPlanFilter(Stage):
                 yield plan
 ```
 
+## Previews: one picture per slide
+
+Add a `SlidePreview` stage after your last filter to write a PNG per slide. Kept tiles are green, each dropped tile has the color of the stage that dropped it, and the tissue segmenter's mask is outlined in cyan. A side panel lists the candidates, the drops per stage and the number kept.
+
+```python
+from wsi_patching import SlidePreview
+
+p = (
+    WSIGrid(slides=slides, resolution=0, unit="level")
+    .then(TilePlanner(tile_size=224, stride=224))
+    .then(PlanTissueFilter())
+    .then(ReadWindowChunker())
+    .then(RegionReadAndBatch())
+    .then(OtsuFilter())
+    .then(SlidePreview("previews/{slide_id}.png"))
+    .to(TorchStreamWriter())
+)
+```
+
+`path` is formatted with `slide_id`, so `"out/{slide_id}/preview.png"` gives a folder per slide. It can also be a function that gets the slide's path and returns the PNG path, for example to mirror your source folders:
+
+```python
+SlidePreview(lambda wsi: Path("out") / Path(wsi).parent.name / f"{Path(wsi).stem}.png")
+```
+
+The stage passes everything through unchanged. It writes the PNG once the slide's last item has passed, so the preview exists before your writer or stream consumer sees that slide end. That lets you keep a picture next to each per-slide output, for example a feature file. Only the stages before it are shown, so put it after the last filter. It keeps no audit data across slides, so it suits large runs. A preview that fails to write is logged and does not stop the run.
+
+`dry_run()` previews look the same as those of a real run with the same thresholds, also when tuning. The stage works on tile plans too, so a dry run of a pipeline that ends with `PlanTissueFilter` and then `SlidePreview` reads only thumbnails. That makes it a fast check of a whole cohort before patching. Use `dry_run(tune=False)` for it, as a tuning dry run keeps every tile.
+
+To draw one from an audited pipeline yourself, call `save_preview(pipeline.get_audit()["by_slide"][slide_id], pipeline.context["tile_size"], "slide.png")`.
+
 ## Auditing a real run
 
 You don't have to dry-run. Pass `audit=True` to a normal run to get the same

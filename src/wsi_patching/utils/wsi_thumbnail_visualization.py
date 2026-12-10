@@ -7,7 +7,7 @@ from typing import Any, Iterable, Mapping, Optional, Sequence, Tuple, Union
 from typing import cast as _cast
 
 import numpy as np
-from PIL import Image, ImageDraw
+from PIL import Image, ImageColor, ImageDraw, ImageFilter, ImageFont
 
 from wsi_patching.backends.fastslide import get_dimensions_for_level, get_level_for_resolution, read_region
 
@@ -15,10 +15,19 @@ CoordLike = Union[Tuple[int, int], Sequence[int], np.ndarray]
 
 # Stable-ish palette for coloring drops by stage (kept patches are always green).
 _STAGE_PALETTE = [
-    "#e74c3c", "#3498db", "#e67e22", "#9b59b6", "#1abc9c",
-    "#f1c40f", "#e84393", "#2c3e50", "#16a085", "#d35400",
+    "#e74c3c",
+    "#3498db",
+    "#e67e22",
+    "#9b59b6",
+    "#1abc9c",
+    "#f1c40f",
+    "#e84393",
+    "#2c3e50",
+    "#16a085",
+    "#d35400",
 ]
 _KEPT_COLOR = "#2ecc71"
+_MASK_COLOR = "#00e5ff"
 
 
 def visualize_selected_patches(
@@ -165,6 +174,64 @@ def visualize_selected_patches(
     save_path = Path(save_path)
     composite.convert("RGB").save(save_path, format="PNG")
     return composite.convert("RGB")
+
+
+def save_preview(
+    entry: Mapping[str, Any], tile_size: int, path: Union[str, Path], *, thumb_long_side: int = 2000
+) -> Path:
+    """Write a PNG of one audited slide: what was patched and what was dropped by which stage.
+
+    Kept tiles are green, dropped tiles take the color of the stage that dropped them,
+    and the tissue segmenter's mask is outlined in cyan. A side panel lists the funnel.
+
+    Args:
+        entry: one slide of `pipeline.get_audit()["by_slide"]`.
+        tile_size: tile size at the patched resolution, as in `pipeline.context["tile_size"]`.
+        path: where to write the PNG.
+        thumb_long_side: long side of the thumbnail in pixels.
+    """
+    wsi_path = entry["wsi_path"]
+    W0, H0 = get_dimensions_for_level(wsi_path, level=0)
+    scale = thumb_long_side / max(W0, H0)
+    thumb = get_thumbnail(wsi_path, (max(1, round(W0 * scale)), max(1, round(H0 * scale))), (W0, H0))
+    tw, th = thumb.size
+    sx, sy = tw / entry["wsi_dims"][0], th / entry["wsi_dims"][1]
+
+    colors = {f["stage"]: _STAGE_PALETTE[j % len(_STAGE_PALETTE)] for j, f in enumerate(entry["funnel"])}
+    layers = [(d["coords"], colors[d["stage"]], 50) for d in entry["dropped"]] + [(entry["kept"], _KEPT_COLOR, 110)]
+    overlay = Image.new("RGBA", (tw, th))
+    draw = ImageDraw.Draw(overlay)
+    for coords, color, alpha in layers:
+        fill = (*ImageColor.getrgb(color), alpha)
+        for x, y in coords:
+            draw.rectangle([x * sx, y * sy, (x + tile_size) * sx - 1, (y + tile_size) * sy - 1], fill=fill)
+
+    mask = entry.get("tissue_mask")
+    if mask is not None:
+        m = Image.fromarray(np.asarray(mask, dtype=np.uint8) * 255).resize((tw, th), Image.Resampling.NEAREST)
+        edge = m.filter(ImageFilter.FIND_EDGES).filter(ImageFilter.MaxFilter(3))
+        overlay.paste((*ImageColor.getrgb(_MASK_COLOR), 255), mask=edge)
+
+    font = ImageFont.load_default(size=max(14, th // 60))
+    lh = int(font.size * 1.5)
+    rows = [(None, Path(wsi_path).stem), (None, f"candidates: {len(entry['candidates'])}")]
+    rows += [(colors[d["stage"]], f"{d['stage']}: -{len(d['coords'])}") for d in entry["dropped"]]
+    rows += [(_KEPT_COLOR, f"kept: {len(entry['kept'])}")]
+    rows += [(_MASK_COLOR, "tissue mask")] if mask is not None else []
+    pw = lh * 2 + max(int(font.getlength(t)) for _, t in rows)
+    out = Image.new("RGB", (tw + pw, max(th, lh * (len(rows) + 1))), "white")
+    out.paste(Image.alpha_composite(thumb.convert("RGBA"), overlay).convert("RGB"), (0, 0))
+    panel = ImageDraw.Draw(out)
+    for i, (color, text) in enumerate(rows):
+        y = lh // 2 + i * lh
+        if color:
+            panel.rectangle([tw + lh // 2, y + lh // 6, tw + lh, y + lh * 2 // 3], fill=color)
+        panel.text((tw + lh * 3 // 2, y), text, fill="black", font=font)
+
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    out.save(path, format="PNG")
+    return path
 
 
 def get_thumbnail(path, max_thumbnail_size: tuple[int, int], slide_dimensions: tuple[int, int]) -> Image.Image:
