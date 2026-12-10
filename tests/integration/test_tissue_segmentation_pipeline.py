@@ -6,25 +6,50 @@ import tifffile
 
 pytest.importorskip("segmentation_models_pytorch")
 
-from wsi_patching.core import PatchExtractor, WSIGrid
-from wsi_patching.filtering import TissueSegmentationFilter
+from wsi_patching.core import PatchExtractor, ReadWindowChunker, RegionReadAndBatch, TilePlanner, WSIGrid
+from wsi_patching.filtering import PlanTissueFilter, TissueSegmentationFilter
 from wsi_patching.writers import NumpyStreamWriter
 
 
-@pytest.fixture(scope="module")
-def tissue_slide(tmp_path_factory):
-    """1024 x 1024 glass with a textured tissue blob over x, y in [256, 768), plus a 2x downsampled level."""
+def _write_slide(tmp_path_factory, name, tissue):
+    """1024 x 1024 glass, with a textured tissue blob over [256, 768)^2 if `tissue`, plus a 2x downsampled level."""
     rng = np.random.default_rng(0)
     img = np.full((1024, 1024, 3), 235, dtype=np.uint8)
     speckle = rng.random((512, 512, 1)) > 0.5
-    img[256:768, 256:768] = np.where(speckle, (200, 120, 190), (120, 60, 150))
-    path = tmp_path_factory.mktemp("tissue") / "tissue.tif"
+    if tissue:
+        img[256:768, 256:768] = np.where(speckle, (200, 120, 190), (120, 60, 150))
+    path = tmp_path_factory.mktemp(name) / f"{name}.tif"
     with tifffile.TiffWriter(str(path)) as tif:
         for lv in range(2):
             tif.write(
                 img[:: 2**lv, :: 2**lv], tile=(256, 256), photometric="rgb", subfiletype=lv, compression="deflate"
             )
     return str(path)
+
+
+@pytest.fixture(scope="module")
+def tissue_slide(tmp_path_factory):
+    return _write_slide(tmp_path_factory, "tissue", tissue=True)
+
+
+@pytest.fixture(scope="module")
+def glass_slide(tmp_path_factory):
+    return _write_slide(tmp_path_factory, "glass", tissue=False)
+
+
+def _plan_filtered(slide):
+    return (
+        WSIGrid(slides=[slide], resolution=0, unit="level", use_gpu=False)
+        .then(TilePlanner(tile_size=96, stride=80))
+        .then(PlanTissueFilter(thumbnail_min_side=512))
+        .then(ReadWindowChunker())
+        .then(RegionReadAndBatch())
+        .to(NumpyStreamWriter(layout="NHWC"))
+    )
+
+
+def _patches(out):
+    return {tuple(c): p for _, patches, cs, _ in out for p, c in zip(patches, cs)}
 
 
 def test_keeps_only_patches_on_the_tissue(tissue_slide):
@@ -38,3 +63,19 @@ def test_keeps_only_patches_on_the_tissue(tissue_slide):
     coords = {tuple(c) for _, _, cs, _ in out for c in cs}
     assert coords == {(x, y) for x in range(256, 768, 128) for y in range(256, 768, 128)}
     assert all(row["segmenter_tissue_fraction"] >= 0.5 for _, _, _, rows in out for row in rows)
+
+
+def test_plan_filter_keeps_what_the_batch_filter_keeps(tissue_slide):
+    batch = (
+        WSIGrid(slides=[tissue_slide], resolution=0, unit="level", use_gpu=False)
+        .then(PatchExtractor(tile_size=96, stride=80))
+        .then(TissueSegmentationFilter(thumbnail_min_side=512))
+        .to(NumpyStreamWriter(layout="NHWC"))
+    )
+    expected, got = _patches(batch.stream()), _patches(_plan_filtered(tissue_slide).stream())
+    assert expected and got.keys() == expected.keys()
+    assert all(np.array_equal(got[c], expected[c]) for c in expected)
+
+
+def test_plan_filter_ends_a_slide_with_no_tissue_cleanly(glass_slide):
+    assert list(_plan_filtered(glass_slide).stream()) == []

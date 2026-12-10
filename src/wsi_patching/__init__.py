@@ -5,6 +5,11 @@ from .annotations import AddAnnotationFromGeoJSON, AddCellAnnotationFromCSV
 from .core import PatchExtractor, ReadWindowChunker, RegionReadAndBatch, TilePlanner, WSIGrid
 from .encoders import PNGEncoder
 from .filtering import LowContrastBackgroundFilter, OtsuFilter, PenArtifactFilter, RemoveEdgeTiles
+
+try:
+    from .filtering import PlanTissueFilter, TissueSegmentationFilter
+except ImportError:
+    pass
 from .regions_of_interest import AttachROIs, RectROIfromXMLProvider, RectROIProvider, WholeSlideProvider
 from .utils import visualize_audit, visualize_selected_patches
 from .writers import NumpyStreamWriter, TorchStreamWriter, WebDatasetWriter
@@ -30,7 +35,9 @@ __all__ = [
     "LowContrastBackgroundFilter",
     "OtsuFilter",
     "PenArtifactFilter",
+    "PlanTissueFilter",
     "RemoveEdgeTiles",
+    "TissueSegmentationFilter",
     # Writers
     "NumpyStreamWriter",
     "WebDatasetWriter",
