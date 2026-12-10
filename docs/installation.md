@@ -19,7 +19,7 @@ The `[gpu]` extra adds `torch`, `torchvision`, `segmentation-models-pytorch`, an
 | Component | Reason |
 |---|---|
 | `PenArtifactFilter` | Batched pen-colour detection runs on CUDA |
-| `TissueSegmentationFilter` | U-Net++ tissue segmentation model |
+| `TissueSegmentationFilter`, `PlanTissueFilter` | U-Net++ tissue segmentation model |
 | `MacenkoNormalizer` | Stain normalisation uses CuPy for speed |
 | `TorchStreamWriter` | Output type is `torch.Tensor` |
 

@@ -108,7 +108,7 @@ If you need to customise individual steps inside `PatchExtractor`, you can chain
 
 ## Filters
 
-All filters accept a `CollatedPatchBatch` and yield a filtered `CollatedPatchBatch`. They can be inserted with `.then()` after `PatchExtractor`.
+All filters except `PlanTissueFilter` accept a `CollatedPatchBatch` and yield a filtered `CollatedPatchBatch`. They can be inserted with `.then()` after `PatchExtractor`.
 
 ### `LowContrastBackgroundFilter`
 
@@ -160,8 +160,29 @@ from wsi_patching.filtering import TissueSegmentationFilter
 | `min_tissue_fraction` | `float` | `0.5` | Minimum fraction of a patch the mask must cover to keep it |
 | `thumbnail_min_side` | `int` | `1024` | Read the thumbnail from the coarsest level whose longest side is at least this |
 | `model_file_path` | `str` | bundled `tissue_seg_v5.pt` | Checkpoint path inside the `wsi_patching` package |
+| `fallback` | `bool` | `False` | When the mask covers less than `min_coverage` of the stained area, warn and also keep the stained area and everything darker than the glass. Catches pale IHC tissue and slides with no glass in view |
+| `min_coverage` | `float` | `0.5` | See `fallback` |
 
 The model sees the whole slide squeezed to 256 x 256, as in training. One mask pixel therefore spans `slide_side / 256` pixels, so the mask is coarse next to small patches. Pair it with `OtsuFilter` when you need patch-level precision at tissue edges.
+
+### `PlanTissueFilter`
+
+The same mask and threshold as `TissueSegmentationFilter`, applied to the tile plan instead of to read batches. Tiles off the tissue are never read, so it is much faster on slides with lots of glass. It keeps exactly the tiles the batch filter keeps. Place it between `TilePlanner` and `ReadWindowChunker`. Takes the same parameters as `TissueSegmentationFilter`. **Requires the `[gpu]` extra** (runs on CPU too).
+
+```python
+from wsi_patching.filtering import PlanTissueFilter
+
+p = (
+    WSIGrid(slides=slides, resolution=0, unit="level")
+    .then(TilePlanner(tile_size=224, stride=224))
+    .then(PlanTissueFilter())
+    .then(ReadWindowChunker())
+    .then(RegionReadAndBatch())
+    .to(NumpyStreamWriter())
+)
+```
+
+Use `TissueSegmentationFilter` instead when you need the audit sliders or the `segmenter_tissue_fraction` column. Plan stages do not show in the audit yet.
 
 ---
 

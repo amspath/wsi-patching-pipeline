@@ -41,6 +41,18 @@ for wsi_id, final_images, final_coords, meta in stream:
     ...
 ```
 
+To drop background before it is read, split `PatchExtractor` into its sub-stages and put `PlanTissueFilter` after the `TilePlanner`. This is the fastest setup for slides with lots of glass.
+```python
+p = (
+    WSIGrid(slides=slides, resolution=0, unit="level", use_gpu=True)
+    .then(TilePlanner(tile_size=224, stride=224))
+    .then(PlanTissueFilter())
+    .then(ReadWindowChunker())
+    .then(RegionReadAndBatch())
+    .to(TorchStreamWriter(layout="NCHW"))
+)
+```
+
 > Useful to know: Stream writers do not order the patches per WSI. This improves speed. You can check the wsi_id returned from the stream to check which WSI each batch belongs to. If you per se want ordered batches, you can set the num_workers to 1. 
 
 `webdataset_materialize_writer_demo.py` shows you how to build a basic pipeline for creating a WebDataset (A materializing pipeline)
@@ -99,6 +111,7 @@ You can also audit a real run with `p.materialize(audit=True)` / `p.stream(audit
   - `OtsuFilter`: Applying otsu's method and filtering on a threshold.
   - `PenArtifactFilter`: Applying histolabs blue, green and red pen filters, but using our own batched, gpu accelerated implementation.
   - `TissueSegmentationFilter`: Segments tissue once per slide on a thumbnail with a U-Net++ trained on kidney slides from eight centres, then drops patches outside the mask.
+  - `PlanTissueFilter`: The same mask, applied to the tile plan, so background tiles are never read. Prefer it over `TissueSegmentationFilter`, unless you need the audit sliders or the `segmenter_tissue_fraction` column. See the example below.
 - Transforms: For transforming your patches 
   - `Macenko Normalizer`: Applies Macenko normalizer, fitting on the first batch it encounters (watch out for the first batch being a background batch).
   - `Reinhard Normalizer`: Applies Reinhard normalizer with the reference LAB color mean and std statistics provided. Uses this configuration by default (computed for "golden" kidney AUMC scans):

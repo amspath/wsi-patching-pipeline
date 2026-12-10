@@ -1,8 +1,10 @@
 import threading
+import warnings
+from dataclasses import replace
 from functools import lru_cache
 from importlib.resources import as_file, files
 from importlib.util import find_spec
-from typing import Iterable, Optional
+from typing import Iterable, Optional, Tuple
 
 import numpy as np
 from PIL import Image
@@ -18,7 +20,7 @@ import torch
 from wsi_patching.backends.fastslide import read_thumbnail
 from wsi_patching.backends.torch_device import get_torch_device
 from wsi_patching.core.pipeline import Stage
-from wsi_patching.core.types.types import CollatedPatchBatch
+from wsi_patching.core.types.types import CollatedPatchBatch, TilePlan
 from wsi_patching.utils.audit import Knob
 
 DEFAULT_MODEL = "assets/models/tissue_seg_v5.pt"
@@ -62,7 +64,13 @@ class TissueSegmentationFilter(Stage):
     AUDIT_KNOBS = (Knob("min_tissue_fraction", "segmenter_tissue_fraction", ">=", permissive=0.0),)
 
     def __init__(
-        self, *, min_tissue_fraction: float = 0.5, thumbnail_min_side: int = 1024, model_file_path: str = DEFAULT_MODEL
+        self,
+        *,
+        min_tissue_fraction: float = 0.5,
+        thumbnail_min_side: int = 1024,
+        model_file_path: str = DEFAULT_MODEL,
+        fallback: bool = False,
+        min_coverage: float = 0.5,
     ):
         """
         Parameters
@@ -76,12 +84,22 @@ class TissueSegmentationFilter(Stage):
 
         model_file_path : str
             Checkpoint path inside the `wsi_patching` package.
+
+        fallback : bool, default False
+            When the mask covers less than `min_coverage` of the stained area, warn and
+            also keep the stained area and everything darker than the glass. Catches
+            pale IHC tissue and slides with no glass in view, which the segmenter misses.
+
+        min_coverage : float, default 0.5
+            See `fallback`.
         """
         if not (0.0 <= min_tissue_fraction <= 1.0):
             raise ValueError("min_tissue_fraction must be in [0, 1]")
         self.min_tissue_fraction = float(min_tissue_fraction)
         self.thumbnail_min_side = int(thumbnail_min_side)
         self.model_file_path = model_file_path
+        self.fallback = fallback
+        self.min_coverage = min_coverage
         self._slide_path: Optional[str] = None
         self._mask_sat: Optional[np.ndarray] = None
 
@@ -90,6 +108,8 @@ class TissueSegmentationFilter(Stage):
             min_tissue_fraction=self.min_tissue_fraction,
             thumbnail_min_side=self.thumbnail_min_side,
             model_file_path=self.model_file_path,
+            fallback=self.fallback,
+            min_coverage=self.min_coverage,
         )
         stage._slide_path = slide_path
         return stage
@@ -119,13 +139,105 @@ class TissueSegmentationFilter(Stage):
     def segment(self, thumbnail: np.ndarray) -> np.ndarray:
         """(H,W,3) uint8 thumbnail -> (S,S) bool tissue mask covering the whole slide."""
         device = str(get_torch_device(self.ctx["use_gpu"]))
-        model, cfg = load_model(self.model_file_path, device)
-        size = (cfg["input_size"],) * 2
-        img = np.asarray(Image.fromarray(thumbnail[..., :3]).resize(size, Image.Resampling.BILINEAR), dtype=np.float32)
-        x = (img / 255.0 - np.float32(cfg["normalize_mean"])) / np.float32(cfg["normalize_std"])
-        with torch.inference_mode():
-            logits = model(torch.from_numpy(x.transpose(2, 0, 1)[None]).to(device))
-        return (logits[0, 0] > 0).cpu().numpy()
+        return tissue_mask(thumbnail, self.model_file_path, device, self.fallback, self.min_coverage)
+
+
+class PlanTissueFilter(Stage):
+    """
+    `TissueSegmentationFilter` on the tile plan: same mask and threshold, but it drops
+    tiles before they are read, so background is never decoded.
+
+    Place it between `TilePlanner` and `ReadWindowChunker`. It adds no metadata column
+    and its drops do not show in the audit; use `TissueSegmentationFilter` for those.
+    """
+
+    def __init__(
+        self,
+        *,
+        min_tissue_fraction: float = 0.5,
+        thumbnail_min_side: int = 1024,
+        model_file_path: str = DEFAULT_MODEL,
+        min_coverage: float = 0.5,
+        fallback: bool = False,
+    ):
+        """Parameters are those of `TissueSegmentationFilter`."""
+        if not (0.0 <= min_tissue_fraction <= 1.0):
+            raise ValueError("min_tissue_fraction must be in [0, 1]")
+        self.min_tissue_fraction = min_tissue_fraction
+        self.thumbnail_min_side = thumbnail_min_side
+        self.model_file_path = model_file_path
+        self.min_coverage = min_coverage
+        self.fallback = fallback
+        self._mask_sat: Optional[np.ndarray] = None
+
+    def for_slide(self, slide_path: str) -> "PlanTissueFilter":
+        return PlanTissueFilter(
+            min_tissue_fraction=self.min_tissue_fraction,
+            thumbnail_min_side=self.thumbnail_min_side,
+            model_file_path=self.model_file_path,
+            min_coverage=self.min_coverage,
+            fallback=self.fallback,
+        )
+
+    def validate(self):
+        self.ctx.require_key("use_gpu")
+        self.ctx.require_key("tile_size")
+        get_torch_device(self.ctx["use_gpu"])
+
+    def __call__(self, it: Iterable[TilePlan]) -> Iterable[TilePlan]:
+        tile = int(self.ctx["tile_size"])
+        for plan in it:
+            if self._mask_sat is None:
+                thumbnail = read_thumbnail(plan.wsi_path, self.thumbnail_min_side)
+                device = str(get_torch_device(self.ctx["use_gpu"]))
+                mask = tissue_mask(thumbnail, self.model_file_path, device, self.fallback, self.min_coverage)
+                self._mask_sat = summed_area_table(mask)
+            tiles = np.asarray(plan.tiles).reshape(-1, 2)
+            keep = box_fractions(self._mask_sat, tiles, tile, plan.dims) >= self.min_tissue_fraction
+            self.log.info(f"Yielding: wsi={plan.wsi_id} roi={plan.roi_index} kept={int(keep.sum())}/{len(keep)}")
+            if keep.any():
+                yield replace(plan, tiles=[tuple(t) for t in tiles[keep].tolist()])
+
+
+def tissue_mask(
+    thumbnail: np.ndarray, model_file_path: str, device: str, fallback: bool = False, min_coverage: float = 0.5
+) -> np.ndarray:
+    """(H,W,3) uint8 thumbnail -> (S,S) bool tissue mask covering the whole slide.
+
+    With `fallback`, a mask covering less than `min_coverage` of the stained area is
+    widened to the stained and dark-under-glass areas, with a warning.
+    """
+    model, cfg = load_model(model_file_path, device)
+    size = (cfg["input_size"],) * 2
+    img = np.asarray(Image.fromarray(thumbnail[..., :3]).resize(size, Image.Resampling.BILINEAR), dtype=np.float32)
+    x = (img / 255.0 - np.float32(cfg["normalize_mean"])) / np.float32(cfg["normalize_std"])
+    with torch.inference_mode():
+        logits = model(torch.from_numpy(x.transpose(2, 0, 1)[None]).to(device))
+    seg = (logits[0, 0] > 0).cpu().numpy()
+    if not fallback:
+        return seg
+    stained = colour_mask(thumbnail, seg.shape[::-1])
+    if seg.sum() >= min_coverage * stained.sum():
+        return seg
+    warnings.warn(
+        f"tissue segmenter covers {seg.mean():.1%} of the slide, but {stained.mean():.1%} is stained; "
+        "adding stained and dark areas",
+        stacklevel=2,
+    )
+    return seg | stained | dark_mask(thumbnail, seg.shape[::-1])
+
+
+def colour_mask(thumbnail: np.ndarray, size: Tuple[int, int], min_saturation: float = 0.05) -> np.ndarray:
+    """(H, W) bool at `size` = (W, H): pixels with HSV saturation above `min_saturation`, so anything stained."""
+    x = np.asarray(Image.fromarray(thumbnail[..., :3]).resize(size, Image.Resampling.BILINEAR), dtype=np.float32)
+    hi = x.max(-1)
+    return (hi - x.min(-1)) > min_saturation * np.maximum(hi, 1)
+
+
+def dark_mask(thumbnail: np.ndarray, size: Tuple[int, int], margin: int = 4) -> np.ndarray:
+    """(H, W) bool at `size` = (W, H): pixels `margin` grey levels darker than the glass, its commonest bright level."""
+    g = np.asarray(Image.fromarray(thumbnail[..., :3]).resize(size, Image.Resampling.BILINEAR).convert("L"))
+    return g < 128 + np.argmax(np.bincount(g.ravel(), minlength=256)[128:255]) - margin
 
 
 def summed_area_table(mask: np.ndarray) -> np.ndarray:
